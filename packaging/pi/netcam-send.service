@@ -1,0 +1,21 @@
+[Unit]
+Description=netcam sender: share this computer's USB camera on the network
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Idle (camera closed, no traffic) until a receiver subscribes on UDP 5001.
+ExecStart=/usr/local/bin/netcam send --source auto --size 1280x720 --fps 30
+Restart=always
+RestartSec=2
+DynamicUser=yes
+SupplementaryGroups=video
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+DevicePolicy=closed
+DeviceAllow=char-video4linux rw
+
+[Install]
+WantedBy=multi-user.target

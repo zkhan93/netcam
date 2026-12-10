@@ -2,7 +2,7 @@
 //! go quiet: while no stream arrives it shows a "no signal" card at the
 //! configured frame rate, so apps keep the camera open and listed.
 
-use std::net::SocketAddr;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -13,6 +13,7 @@ use zune_core::options::DecoderOptions;
 use zune_jpeg::JpegDecoder;
 
 use crate::camera::CameraOutput;
+use crate::control;
 use crate::frame;
 use crate::rtp;
 use crate::rtpjpeg::Depacketizer;
@@ -22,7 +23,58 @@ pub struct Config {
     pub fps: u32,
     /// After this long without a complete frame, switch to the no-signal card.
     pub idle: Duration,
+    /// Sender to subscribe to ("host" or "host:port" of its control port).
+    pub from: Option<String>,
     pub verbose: bool,
+}
+
+/// Sends the subscription heartbeat to the sender, re-resolving its name now
+/// and then (DHCP, mDNS names, a Pi that moves networks).
+struct Subscription {
+    target: String,
+    addr: Option<SocketAddr>,
+    resolved_at: Option<Instant>,
+    next: Instant,
+    warned: bool,
+}
+
+impl Subscription {
+    fn new(from: &str) -> Self {
+        let target = if from.rsplit_once(':').is_some_and(|(_, p)| p.parse::<u16>().is_ok()) {
+            from.to_string()
+        } else {
+            format!("{from}:{}", control::DEFAULT_PORT)
+        };
+        Self { target, addr: None, resolved_at: None, next: Instant::now(), warned: false }
+    }
+
+    fn tick(&mut self, sock: &std::net::UdpSocket) {
+        let now = Instant::now();
+        if now < self.next {
+            return;
+        }
+        self.next = now + control::INTERVAL;
+        if self.resolved_at.is_none_or(|t| now - t > Duration::from_secs(30)) || self.addr.is_none() {
+            self.resolved_at = Some(now);
+            match self.target.to_socket_addrs().map(|mut a| a.find(|a| a.is_ipv4())) {
+                Ok(Some(a)) => {
+                    if self.addr != Some(a) {
+                        eprintln!("netcam: subscribing to {} ({a})", self.target);
+                    }
+                    self.addr = Some(a);
+                    self.warned = false;
+                }
+                _ if !self.warned => {
+                    eprintln!("netcam: cannot resolve {} yet; will keep trying", self.target);
+                    self.warned = true;
+                }
+                _ => {}
+            }
+        }
+        if let Some(a) = self.addr {
+            let _ = sock.send_to(control::HEARTBEAT, a);
+        }
+    }
 }
 
 pub fn run(cfg: &Config, cam: &mut dyn CameraOutput) -> Result<()> {
@@ -49,6 +101,7 @@ pub fn run(cfg: &Config, cam: &mut dyn CameraOutput) -> Result<()> {
     let mut stats_at = Instant::now() + Duration::from_secs(10);
     let mut frames_since = 0u64;
     let mut signal = false;
+    let mut sub = cfg.from.as_deref().map(Subscription::new);
     let (mut t_decode, mut t_convert, mut t_write) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
 
     eprintln!(
@@ -57,6 +110,9 @@ pub fn run(cfg: &Config, cam: &mut dyn CameraOutput) -> Result<()> {
     );
 
     loop {
+        if let Some(s) = sub.as_mut() {
+            s.tick(&sock);
+        }
         let now = Instant::now();
         let live = last_frame.is_some_and(|t| now - t < cfg.idle);
         if live != signal {
