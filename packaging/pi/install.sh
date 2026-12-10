@@ -19,5 +19,5 @@ systemctl restart netcam-send.service
 sleep 1
 systemctl --no-pager --lines=4 status netcam-send.service || true
 echo
-echo "netcam-send is running. It waits on UDP 5001 and opens the camera only"
-echo "while a receiver (netcam recv --from <this host>) is subscribed."
+echo "netcam-send is running. It waits on UDP 5001 and opens the camera only while"
+echo "a receiver is subscribed. Receivers on this network find it automatically."
