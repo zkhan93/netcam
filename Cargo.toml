@@ -2,6 +2,12 @@
 name = "netcam"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+description = "Share a camera over the network as a native webcam"
+
+[lib]
+# rlib for the netcam command; staticlib for the macOS Camera Extension (C API).
+crate-type = ["rlib", "staticlib"]
 
 [dependencies]
 anyhow = "1.0.105"

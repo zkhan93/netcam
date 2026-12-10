@@ -1,0 +1,19 @@
+//! netcam: share a camera over the network and show it as a native webcam.
+//!
+//! The portable core (network, RTP/JPEG, decode, frames) lives here and is
+//! used by the `netcam` command and, through the C API in [`ffi`], by the
+//! macOS Camera Extension.
+
+pub mod camera;
+pub mod capture;
+pub mod control;
+pub mod ffi;
+pub mod frame;
+pub mod jpeg_tables;
+pub mod recv;
+pub mod rtp;
+pub mod rtpjpeg;
+pub mod rtpjpeg_pay;
+pub mod send;
+#[cfg(target_os = "linux")]
+pub mod v4l2;

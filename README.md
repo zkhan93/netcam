@@ -10,26 +10,83 @@ a virtual webcam. The stream is ordinary UDP, so it works the same over home
 Wi-Fi, Ethernet, or a later Wi-Fi Direct link.
 
 **Direction:** one repo and one program, `netcam`, with a native camera on
-every OS. The shared core (network receive, RTP/JPEG reassembly, JPEG decode,
-"no signal" card) is portable Rust. Only a small backend per OS is native:
-v4l2loopback on Linux (done), a CoreMediaIO Camera Extension on macOS
-(planned), and MFCreateVirtualCamera on Windows (optional). See "Prior art"
-below for why we build rather than reuse.
+every OS. The shared core (network, RTP/JPEG, JPEG decode, "no signal" card)
+is portable Rust. Only a small backend per OS is native: v4l2loopback on Linux
+(done), a CoreMediaIO Camera Extension on macOS (written, not yet built), and
+MFCreateVirtualCamera on Windows (optional). See "Prior art" below for why we
+build rather than reuse.
 
-**Status (2026-12-10):** the Linux receiver is written in Rust (`netcam recv`)
-and passes end-to-end tests. The Linux proof works. A test pattern sent over the
-network shows up as a webcam called `netcam` on this laptop. `v4l2-ctl`,
-`ffmpeg`/`ffplay`, headless Chrome, and the user's own desktop Chrome (through
-PipeWire) all see it and play it. It adds about
-5 ms on one machine and an estimated ~12 ms Pi→laptop over Wi-Fi. macOS is
-researched and planned below, not built. The real Logitech camera is not wired in
-yet.
+**Status (2026-12-10):**
+- **Pi → Linux works with the real camera.** The Logitech C920 on pi-bot
+  (`netcam send`) shows up as the webcam `netcam` on this laptop (`netcam
+  recv`, an installed boot service): 1280×720 at ~29.5 fps, no lost packets
+  over home Wi-Fi, ~10% of one Pi core, ~40–60 Mbit/s.
+- **Zero configuration:** receivers broadcast a subscription on the local
+  network. The Pi streams to whoever subscribes, and closes the camera when
+  nobody does.
+- **macOS:** `netcam.app` plus a Camera Extension in `macos/`, using the
+  same Rust core through a C API. The C API and the Mac static libraries are
+  built and tested here. The Swift has never been compiled; see
+  `macos/README.md`.
+- Earlier proofs and measurements are further down.
+
+## Quick start: what to run where
+
+| Machine | Do this once | Result |
+|---|---|---|
+| **Pi** (has the USB camera) | On the laptop: `packaging/pi/deploy.sh pi-bot` (asks for the Pi's sudo password) | `netcam-send.service`: idle until someone subscribes, then streams the first USB camera |
+| **Linux** computer | `cargo build --release && sudo packaging/linux/install.sh` | `netcam.service`: camera "netcam" at `/dev/video10`, always present, live while the Pi is up |
+| **Mac** | Build `macos/` in Xcode, copy to /Applications, click Install camera (`macos/README.md`) | Camera "netcam" in every app |
+
+All machines must be on the same network (or Wi-Fi Direct group), and UDP
+5000 (to receivers) and 5001 (to the Pi) must be open. Across routers, give
+receivers `--from <pi address>`.
+
+## netcam send: the camera side
+
+```bash
+netcam send --source auto                 # first USB camera, 1280x720 @ 30, waits for receivers
+netcam send --source test                 # built-in colour bars, no camera
+netcam send --source /dev/v4l/by-id/... --size 1920x1080 --to 192.168.1.103:5000   # always-on target
+```
+
+- Takes the camera's **own MJPEG** frames by V4L2 mmap streaming and packetizes
+  them as RTP/JPEG: no decode, no re-encode (`src/capture/linux.rs`,
+  `src/rtpjpeg_pay.rs`). Tests round-trip JPEGs through the packetizer and the
+  receiver's depacketizer and check for identical pixels.
+- **Subscriptions** (`src/control.rs`): a receiver sends `NETCAM/1 SUBSCRIBE`
+  to UDP 5001 every second, from its RTP socket. By default it broadcasts this;
+  with `--from HOST` it sends to that host. The sender streams to every address
+  heard from in the last 4 s, opens the camera on the first subscriber, and
+  closes it after the last one leaves. Tested over Wi-Fi with both broadcast
+  and `--from`.
+- `--source auto` uses the first `/dev/v4l/by-id/*-video-index0`: USB cameras
+  only. The Pi's CSI camera (Basar's) is not listed there, so it can't be
+  picked. It is looked up again on every subscribe, so replugging works.
+- **Steady frame rate:** the C920 had `exposure_dynamic_framerate` on, so it
+  dropped to 15 fps in a dim room. The sender turns it off, so the rate stays
+  at 30 fps. Use `--allow-slow-exposure` to keep the brighter, slower mode.
+- **C920 specifics:** it gives Cb and Cr separate but identical quantization
+  tables, which RFC 2435 can't express directly. The sender accepts that case
+  and refuses frames whose Cb and Cr tables really differ. It writes a DRI
+  segment with interval 0, which is ignored. It uses standard Huffman tables.
+- Frames are 4:2:2, about 150–250 KB each at 720p in a dim room, so 40–60
+  Mbit/s at 30 fps. The C920 has no JPEG quality control. If a link can't carry
+  that, the options are a lower `--size` or re-encoding on the Pi (not built).
+- **Basar on pi-bot:** Basar's libcamera process keeps the C920's device node
+  open (libcamera opens every camera when it's plugged in), but it streams only
+  from the Pi camera. netcam captures the C920 alongside it without problems.
+  Neither touches the other's camera.
+- The Pi binary is a static `aarch64-unknown-linux-musl` build (1.3 MB),
+  linked with Rust's bundled `rust-lld`, so no cross C toolchain is needed.
+  `deploy.sh` builds it and installs it.
 
 ## netcam (Rust): the receiver
 
 ```bash
 cargo build --release
-./target/release/netcam recv                      # 0.0.0.0:5000 -> /dev/video10, 1280x720 @ 30
+./target/release/netcam recv                      # subscribe by broadcast; 0.0.0.0:5000 -> /dev/video10, 1280x720 @ 30
+./target/release/netcam recv --from 192.168.1.104 # subscribe to one sender
 ./target/release/netcam recv --size 1920x1080 -v  # other size, with stats every 10 s
 ```
 
@@ -98,8 +155,12 @@ test pattern / USB camera  ──►  RTP/JPEG over UDP  ──► netcam-recv �
 
 | File | What it is |
 |---|---|
-| `src/`, `Cargo.toml` | The `netcam` program (Rust). See above. |
-| `packaging/linux/` | `install.sh`, systemd unit, modprobe config. |
+| `src/`, `Cargo.toml` | The `netcam` program and library (Rust): `send`, `recv`, C API (`src/ffi.rs`). |
+| `include/netcam.h` | C API header, used by the macOS Camera Extension. |
+| `tests/c/` | C test of the API (`tests/c/run.sh`). |
+| `packaging/linux/` | Receiver: `install.sh`, systemd unit, modprobe config. |
+| `packaging/pi/` | Sender: `deploy.sh` (run on the laptop), `install.sh`, systemd unit. |
+| `macos/` | `netcam.app` + Camera Extension (Xcode/XcodeGen); see `macos/README.md`. |
 | `netcam-send` | Sends a live SMPTE test pattern with a clock as RTP/JPEG to `HOST:PORT` (GStreamer). |
 | `netcam-recv` | The original GStreamer proof receiver, kept for comparison. Receives RTP/JPEG on `PORT`, decodes it, and writes YUY2 into the loopback device. It can also show the stream in a `window` or decode it to `null` for debugging. |
 | `verify-linux.sh` | Runs the whole Linux proof and prints the evidence: device listing, format, a frame read with ffmpeg, and latency through the loopback and straight off the network. |
@@ -298,7 +359,7 @@ ffmpeg -re -f lavfi -i testsrc2=size=1280x720:rate=30 -c:v mjpeg -huffman defaul
   a LAN. On a lossy link, add a small `rtpjitterbuffer latency=20` for
   reordering, or FEC (`rtpulpfecenc`/`rtpulpfecdec`).
 
-## macOS: plan (not built; this session ran on Linux)
+## macOS: background research (the build is in `macos/`)
 
 ### The proper route: a CoreMediaIO Camera Extension
 
@@ -377,44 +438,27 @@ Expect OBS to add a frame or two of delay (its media-source buffering and render
 loop). It proves the path, but it is not the final product. None of the Mac steps
 have been tried yet.
 
-## Pi side: sending the real Logitech camera (next step)
+## Pi side: earlier notes
 
-- The Logitech HD 1080p (C9xx/C270 family) is a standard UVC camera with native
-  **MJPEG** at 640×480 up to 1920×1080, 30 fps. So the Pi only forwards JPEGs: no
-  decode, no re-encode, near-zero CPU on the Pi 4.
-- **Leave Basar alone:** address the webcam by its stable path
-  `/dev/v4l/by-id/usb-046d_*-video-index0`, never by `/dev/videoN`. The Pi's own
-  camera and its `bcm2835` codec/ISP nodes already use `/dev/video10…23`, and
-  `basar-daemon.service` owns the Pi camera.
-- First check what the camera offers:
-  `v4l2-ctl -d /dev/v4l/by-id/usb-046d_*-video-index0 --list-formats-ext`.
-- Sender with GStreamer. This needs `sudo apt install gstreamer1.0-tools
-  gstreamer1.0-plugins-good` on the Pi, which has only ffmpeg today:
-
-  ```bash
-  gst-launch-1.0 v4l2src device=/dev/v4l/by-id/usb-046d_XXXX-video-index0 ! image/jpeg,width=1280,height=720,framerate=30/1 ! rtpjpegpay mtu=1400 ! udpsink host=192.168.1.103 port=5000 sync=false
-  ```
-  For several receivers (laptop and Mac): `multiudpsink clients=192.168.1.103:5000,MAC_IP:5000`.
-- Or ffmpeg with no new packages:
-  `ffmpeg -f v4l2 -input_format mjpeg -video_size 1280x720 -framerate 30 -i /dev/v4l/by-id/… -c:v copy -f rtp rtp://192.168.1.103:5000?pkt_size=1400`.
-  Check the image on the receiver because of the quant-table gotcha above. UVC
-  JPEGs usually leave out Huffman tables (they rely on the standard ones), which
-  is exactly what RTP/JPEG assumes.
-- RFC 2435 limits frames to 2040×2040, so 1080p fits. At 1080p, expect 25–70
-  Mbit/s. Use 720p or a lower camera JPEG quality if the link is tight. The Pi 4
-  can also hardware-encode H.264 (`v4l2h264enc`, 1080p30) for around 5 Mbit/s.
-  That costs a decode on each receiver and a little delay.
-- Latency: the camera's own delay plus about 12 ms (measured above over home
-  Wi-Fi).
+The Pi side is now `netcam send` (above). Earlier alternatives, kept for
+reference:
+- GStreamer: `v4l2src device=/dev/v4l/by-id/… ! image/jpeg,width=1280,height=720,framerate=30/1 ! rtpjpegpay ! udpsink host=… port=5000`.
+  This needs GStreamer installed on the Pi.
+- ffmpeg: `ffmpeg -f v4l2 -input_format mjpeg … -c:v copy -f rtp rtp://…:5000`.
+  Watch for the quant-table gotcha with GStreamer receivers. `netcam recv`
+  handles it.
+- The Pi 4 can hardware-encode H.264 (`v4l2h264enc`) at about 5 Mbit/s if
+  bandwidth becomes the limit. That costs decode work on each receiver.
 
 ### What Wi-Fi Direct changes
 
 The stream itself does not change: it is just UDP to an IP address. What changes:
 - **Addressing:** the P2P group gets its own subnet (the group owner hands out
-  DHCP), so the sender must target the receiver's P2P-interface IP. Use mDNS
-  discovery or fixed IPs on the group.
+  DHCP). netcam's broadcast subscription finds the sender on whatever subnet
+  the receiver is on, so no IPs need configuring.
 - **Unicast, not multicast:** Wi-Fi sends multicast at the slowest basic rate.
-  Send one unicast stream per receiver (`multiudpsink`).
+  netcam already sends one unicast stream per subscribed receiver; only the
+  1-per-second heartbeat is broadcast.
 - **Bandwidth:** USB Wi-Fi dongles, especially on 2.4 GHz, may not sustain
   20–70 Mbit/s of MJPEG. Prefer 5 GHz, 720p, or H.264.
 - **Loss:** a lost packet drops a whole JPEG frame. If loss is noticeable, add
@@ -458,19 +502,20 @@ but LemurCam needs H.264.
 
 ## Left to do
 
-1. Wire in the real Logitech camera on pi-bot (packages, by-id path, passthrough)
-   and confirm the image and the quant-table behaviour.
-2. Glass-to-glass latency with the real camera (stopwatch test).
-3. Linux service: done (`netcam recv` + `packaging/linux/`). Still to do: run
-   `install.sh` and confirm Chrome sees the camera after a reboot, with no
-   restarts; mDNS discovery of senders; a `.deb`; hardware JPEG decode if CPU
-   matters.
-4. macOS backend in this repo: a `netcam.app` with a Swift Camera Extension,
-   following LemurCam's source+sink pattern (MIT). It reuses the Rust core
-   (built as a static library) for network, depacketizing and decode, so the
-   stream logic is not written twice. Needs a paid Apple Developer account
-   for signing.
-5. Wi-Fi Direct link: bring up the P2P group, then re-measure bandwidth, loss and
-   latency.
-6. Optional: try Zoom and Cheese on Linux. They use the same V4L2 path that Chrome
-   and ffmpeg already proved.
+1. **Pi:** run `packaging/pi/deploy.sh pi-bot` to install the sender as a boot
+   service. Until now it has only run by hand.
+2. **Linux laptop:** re-run `sudo packaging/linux/install.sh` to pick up the
+   subscribing receiver. The installed service is from before subscriptions,
+   so it doesn't ask the Pi to stream.
+3. **macOS:** first build on a Mac (`macos/README.md`), then fix what the
+   compiler and signing find. Check Local Network privacy for the extension.
+4. Glass-to-glass latency with the real camera (stopwatch test). End-to-end
+   software latency was measured only with the stamped test sender (~5–12 ms).
+5. Bandwidth: 40–60 Mbit/s for 720p30 from the C920. Fine on home Wi-Fi so far;
+   measure on the Wi-Fi Direct link, and add a re-encode/quality option on the
+   Pi if needed.
+6. Wi-Fi Direct link: bring up the P2P group, then re-measure bandwidth, loss
+   and latency.
+7. Linux extras: a `.deb`, mDNS names, hardware JPEG decode if CPU matters,
+   Zoom/Cheese spot checks.
+8. Optional: a Windows backend (MFCreateVirtualCamera).

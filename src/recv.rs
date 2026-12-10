@@ -3,6 +3,8 @@
 //! configured frame rate, so apps keep the camera open and listed.
 
 use std::net::{SocketAddr, ToSocketAddrs};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -24,8 +26,12 @@ pub struct Config {
     /// After this long without a complete frame, switch to the no-signal card.
     pub idle: Duration,
     /// Sender to subscribe to ("host" or "host:port" of its control port).
+    /// `None`: broadcast the heartbeat on the local network, so any sender
+    /// there answers (zero configuration).
     pub from: Option<String>,
     pub verbose: bool,
+    /// When set to true, `run` returns (used by the C API's stop call).
+    pub stop: Option<Arc<AtomicBool>>,
 }
 
 /// Sends the subscription heartbeat to the sender, re-resolving its name now
@@ -77,13 +83,20 @@ impl Subscription {
     }
 }
 
-pub fn run(cfg: &Config, cam: &mut dyn CameraOutput) -> Result<()> {
-    let sock = Socket::new(Domain::for_address(cfg.listen), Type::DGRAM, Some(Protocol::UDP))?;
-    sock.set_reuse_address(true)?;
+/// Bind the receive socket (fails if another receiver already has the port).
+pub fn bind(listen: SocketAddr) -> Result<std::net::UdpSocket> {
+    let sock = Socket::new(Domain::for_address(listen), Type::DGRAM, Some(Protocol::UDP))?;
     // One 1080p JPEG is ~100-300 packets; give the kernel room for a few frames.
     let _ = sock.set_recv_buffer_size(4 << 20);
-    sock.bind(&cfg.listen.into()).with_context(|| format!("binding {}", cfg.listen))?;
-    let sock: std::net::UdpSocket = sock.into();
+    sock.bind(&listen.into()).with_context(|| format!("binding {listen}"))?;
+    Ok(sock.into())
+}
+
+pub fn run(cfg: &Config, cam: &mut dyn CameraOutput) -> Result<()> {
+    run_with_socket(cfg, bind(cfg.listen)?, cam)
+}
+
+pub fn run_with_socket(cfg: &Config, sock: std::net::UdpSocket, cam: &mut dyn CameraOutput) -> Result<()> {
     let period = Duration::from_secs_f64(1.0 / cfg.fps as f64);
     sock.set_read_timeout(Some(period / 2))?;
 
@@ -101,7 +114,11 @@ pub fn run(cfg: &Config, cam: &mut dyn CameraOutput) -> Result<()> {
     let mut stats_at = Instant::now() + Duration::from_secs(10);
     let mut frames_since = 0u64;
     let mut signal = false;
-    let mut sub = cfg.from.as_deref().map(Subscription::new);
+    let target = cfg.from.clone().unwrap_or_else(|| format!("255.255.255.255:{}", control::DEFAULT_PORT));
+    if cfg.from.is_none() {
+        sock.set_broadcast(true)?;
+    }
+    let mut sub = Some(Subscription::new(&target));
     let (mut t_decode, mut t_convert, mut t_write) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
 
     eprintln!(
@@ -110,6 +127,9 @@ pub fn run(cfg: &Config, cam: &mut dyn CameraOutput) -> Result<()> {
     );
 
     loop {
+        if cfg.stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)) {
+            return Ok(());
+        }
         if let Some(s) = sub.as_mut() {
             s.tick(&sock);
         }

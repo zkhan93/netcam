@@ -1,0 +1,52 @@
+# XcodeGen spec: `brew install xcodegen && xcodegen` in this folder makes Netcam.xcodeproj.
+# Before building, set DEVELOPMENT_TEAM (your Apple Team ID) and NETCAM_BUNDLE_PREFIX below.
+name: Netcam
+options:
+  deploymentTarget:
+    macOS: "13.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    DEVELOPMENT_TEAM: "" # e.g. AB12CD34EF (developer.apple.com > Membership)
+    NETCAM_BUNDLE_PREFIX: com.example # reverse-DNS you own, e.g. com.zeeshan
+    CODE_SIGN_STYLE: Automatic
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    SWIFT_VERSION: "5.0"
+    ENABLE_HARDENED_RUNTIME: YES
+targets:
+  Netcam:
+    type: application
+    platform: macOS
+    sources: [NetcamApp]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(NETCAM_BUNDLE_PREFIX).netcam
+        PRODUCT_NAME: netcam
+        CODE_SIGN_ENTITLEMENTS: NetcamApp/NetcamApp.entitlements
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: netcam
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.video
+    dependencies:
+      # Embedded into netcam.app/Contents/Library/SystemExtensions.
+      - target: NetcamCamera
+        embed: true
+  NetcamCamera:
+    type: system-extension
+    platform: macOS
+    sources: [CameraExtension]
+    preBuildScripts:
+      - name: Build Rust core (libnetcam.a)
+        script: '"$SRCROOT/build-rust.sh"'
+        basedOnDependencyAnalysis: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(NETCAM_BUNDLE_PREFIX).netcam.camera
+        PRODUCT_NAME: $(PRODUCT_BUNDLE_IDENTIFIER)
+        CODE_SIGN_ENTITLEMENTS: CameraExtension/CameraExtension.entitlements
+        INFOPLIST_FILE: CameraExtension/Info.plist
+        SWIFT_OBJC_BRIDGING_HEADER: CameraExtension/Netcam-Bridging-Header.h
+        HEADER_SEARCH_PATHS: $(SRCROOT)/../include
+        LIBRARY_SEARCH_PATHS: $(SRCROOT)/../target/universal-apple-darwin/release
+        OTHER_LDFLAGS: -lnetcam
+        SKIP_INSTALL: YES

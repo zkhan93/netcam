@@ -1,17 +1,6 @@
 //! netcam: share a camera over the network and show it as a native webcam.
 
-mod camera;
-mod capture;
-mod control;
-mod frame;
-mod jpeg_tables;
-mod recv;
-mod rtp;
-mod rtpjpeg;
-mod rtpjpeg_pay;
-mod send;
-#[cfg(target_os = "linux")]
-mod v4l2;
+use netcam::{camera, capture, control, frame, recv, send};
 
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::time::Duration;
@@ -23,7 +12,7 @@ netcam - share a camera over the network as a native webcam
 
 USAGE:
     netcam send [OPTIONS]               (on the computer with the camera)
-    netcam recv --from HOST [OPTIONS]   (on each computer that wants the webcam)
+    netcam recv [OPTIONS]               (on each computer that wants the webcam)
 
 Receivers subscribe to the sender (heartbeat to its UDP control port every
 second); the sender streams to all subscribers and closes the camera when
@@ -43,8 +32,9 @@ SEND OPTIONS:
                      (brighter picture; netcam keeps the rate steady by default)
 
 RECV OPTIONS:
-    --from HOST[:PORT]  sender to subscribe to, e.g. pi-bot.local
-                     (without it, only receives senders that use --to)
+    --from HOST[:PORT]  sender to subscribe to, e.g. 192.168.1.104
+                     [default: broadcast on the local network; any netcam
+                     sender there answers]
     --listen ADDR    UDP address to receive RTP/JPEG on       [default: 0.0.0.0:5000]
     --device PATH    virtual camera device (Linux)             [default: /dev/video10]
     --null           decode but don't write to a camera (testing)
@@ -114,6 +104,7 @@ fn main() -> Result<()> {
                 idle: Duration::from_millis(idle_ms),
                 from,
                 verbose,
+                stop: None,
             };
             let mut cam = open_camera(&device, null, size, fps)?;
             recv::run(&cfg, cam.as_mut())

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Install netcam as a boot-time Linux service. Run with sudo from the repo:
-#   cargo build --release && sudo packaging/linux/install.sh --from 192.168.1.104
-# --from HOST: the camera computer to subscribe to (kept in /etc/default/netcam;
-#              omit it on upgrades to keep the current setting).
+#   cargo build --release && sudo packaging/linux/install.sh
+# By default the receiver finds the camera computer by broadcast on the local
+# network. --from HOST subscribes to one host instead (needed across routers);
+# it is kept in /etc/default/netcam, and omitting it on upgrades keeps it.
 # Uninstall: sudo packaging/linux/install.sh --uninstall
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
