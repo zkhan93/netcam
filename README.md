@@ -67,8 +67,15 @@ This installs `/usr/local/bin/netcam`, the modprobe options
 system unit `netcam.service`. The unit runs as an unprivileged dynamic user in
 the `video` group, may touch only `/dev/video10`, starts before the display
 manager, and restarts on failure. Uninstall with
-`sudo packaging/linux/install.sh --uninstall`. Not yet run on this laptop, since
-it needs sudo.
+`sudo packaging/linux/install.sh --uninstall`.
+
+Installed on this laptop on 2026-12-10. With no stream running, the service
+holds `/dev/video10` as a *Video Capture* device and PipeWire lists `netcam
+(V4L2)` as a source. A stamped stream sent to it measured 6.6 ms median
+(p95 7.8 ms, 300 frames, 0 dropped) from the moment a frame is stamped to the
+moment an app reads it from `/dev/video10`. The service went back to "no
+signal" when the stream stopped. Not yet checked: that after a reboot, Chrome
+lists the camera with no restarts.
 
 ## How it works
 
