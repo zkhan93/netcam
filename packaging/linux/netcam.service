@@ -1,0 +1,24 @@
+[Unit]
+Description=netcam: network camera as a native webcam (/dev/video10)
+Documentation=file:///usr/local/share/doc/netcam/README.md
+# The loopback device must exist; start before the desktop session (and
+# PipeWire) so every app sees a capture camera from the first moment.
+After=systemd-modules-load.service network.target
+Wants=systemd-modules-load.service
+Before=display-manager.service
+
+[Service]
+ExecStart=/usr/local/bin/netcam recv --listen 0.0.0.0:5000 --device /dev/video10 --size 1280x720 --fps 30
+Restart=always
+RestartSec=1
+DynamicUser=yes
+SupplementaryGroups=video
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+DeviceAllow=/dev/video10 rw
+DevicePolicy=closed
+
+[Install]
+WantedBy=multi-user.target

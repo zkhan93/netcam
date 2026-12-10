@@ -9,13 +9,66 @@ its picture as a plain IP stream. Each receiving computer turns that stream into
 a virtual webcam. The stream is ordinary UDP, so it works the same over home
 Wi-Fi, Ethernet, or a later Wi-Fi Direct link.
 
-**Status (2026-12-10):** the Linux proof works. A test pattern sent over the
+**Direction:** one repo and one program, `netcam`, with a native camera on
+every OS. The shared core (network receive, RTP/JPEG reassembly, JPEG decode,
+"no signal" card) is portable Rust. Only a small backend per OS is native:
+v4l2loopback on Linux (done), a CoreMediaIO Camera Extension on macOS
+(planned), and MFCreateVirtualCamera on Windows (optional). See "Prior art"
+below for why we build rather than reuse.
+
+**Status (2026-12-10):** the Linux receiver is written in Rust (`netcam recv`)
+and passes end-to-end tests. The Linux proof works. A test pattern sent over the
 network shows up as a webcam called `netcam` on this laptop. `v4l2-ctl`,
 `ffmpeg`/`ffplay`, headless Chrome, and the user's own desktop Chrome (through
 PipeWire) all see it and play it. It adds about
 5 ms on one machine and an estimated ~12 ms Pi→laptop over Wi-Fi. macOS is
 researched and planned below, not built. The real Logitech camera is not wired in
 yet.
+
+## netcam (Rust): the receiver
+
+```bash
+cargo build --release
+./target/release/netcam recv                      # 0.0.0.0:5000 -> /dev/video10, 1280x720 @ 30
+./target/release/netcam recv --size 1920x1080 -v  # other size, with stats every 10 s
+```
+
+What it does, and why it matters for a native feel:
+- **The camera is always there.** It opens `/dev/video10` at start and writes a
+  "NETCAM / NO SIGNAL" card at the camera's frame rate whenever no stream is
+  arriving. So the device is always a capture camera, PipeWire and Chrome list
+  it, and apps never see it freeze or vanish when the Pi reboots. Without this
+  we had to restart PipeWire and Chrome, as the gotchas below describe.
+- **Fixed format:** YUYV, BT.601 limited range, at the size and fps you
+  configure. Incoming frames of any size are scaled to it (tested: 1920×1080 from
+  the Pi into 1280×720).
+- **Own RTP/JPEG depacketizer** (RFC 2435, `src/rtpjpeg.rs`): it handles
+  GStreamer senders (two tables, Q=255), ffmpeg senders (one shared table, which
+  GStreamer's own depayloader mis-decodes; tested clean here) and Q<128 senders.
+  It drops a frame on any lost packet.
+- **Follows one sender at a time.** Another can take over once the first has
+  been silent for `--idle-ms`.
+- Decode uses `zune-jpeg` (pure Rust). The RGB→YUYV conversion is split across
+  up to 4 cores. Per 720p frame: decode 2.4 ms, convert 1.3 ms, write 0.2 ms.
+  1080p decode takes 6.7 ms.
+- Code layout: `src/rtp.rs`, `src/rtpjpeg.rs` and `src/jpeg_tables.rs` handle
+  the network; `src/frame.rs` the pixels; `src/recv.rs` the loop;
+  `src/camera/linux.rs` the v4l2loopback output via raw V4L2 ioctls. Run
+  `cargo test` for 15 unit tests.
+
+### Install as a boot-time service (Linux)
+
+```bash
+cargo build --release && sudo packaging/linux/install.sh
+```
+
+This installs `/usr/local/bin/netcam`, the modprobe options
+(`/etc/modprobe.d/netcam.conf` and `/etc/modules-load.d/netcam.conf`), and a
+system unit `netcam.service`. The unit runs as an unprivileged dynamic user in
+the `video` group, may touch only `/dev/video10`, starts before the display
+manager, and restarts on failure. Uninstall with
+`sudo packaging/linux/install.sh --uninstall`. Not yet run on this laptop, since
+it needs sudo.
 
 ## How it works
 
@@ -38,8 +91,10 @@ test pattern / USB camera  ──►  RTP/JPEG over UDP  ──► netcam-recv �
 
 | File | What it is |
 |---|---|
+| `src/`, `Cargo.toml` | The `netcam` program (Rust). See above. |
+| `packaging/linux/` | `install.sh`, systemd unit, modprobe config. |
 | `netcam-send` | Sends a live SMPTE test pattern with a clock as RTP/JPEG to `HOST:PORT` (GStreamer). |
-| `netcam-recv` | Receives RTP/JPEG on `PORT`, decodes it, and writes YUY2 into the loopback device. It can also show the stream in a `window` or decode it to `null` for debugging. |
+| `netcam-recv` | The original GStreamer proof receiver, kept for comparison. Receives RTP/JPEG on `PORT`, decodes it, and writes YUY2 into the loopback device. It can also show the stream in a `window` or decode it to `null` for debugging. |
 | `verify-linux.sh` | Runs the whole Linux proof and prints the evidence: device listing, format, a frame read with ffmpeg, and latency through the loopback and straight off the network. |
 | `tools/stamp_sender.py` | Sender that writes the current time (µs) into each frame's pixels as 64 black/white squares, for latency measurement. |
 | `tools/latency_probe.py` | Reads frames the way an app does (from `/dev/video10`, or straight from UDP), decodes the time in the pixels, and reports how old each frame is. |
@@ -158,6 +213,21 @@ frame (~21 Mbit/s), and the stamp pattern is about 33 KB per frame (~8 Mbit/s).
 A real camera's MJPEG at 1080p is typically 100–300 KB per frame
 (25–70 Mbit/s).
 
+### Latency of the Rust receiver against the GStreamer one
+
+The same stamped sender and the same probe reading `/dev/video10`, alternating
+runs of 300 frames each, later the same day:
+
+| Receiver | median (two runs) | p95 |
+|---|---|---|
+| `netcam-recv` (GStreamer, libjpeg-turbo) | 12.5 / 11.8 ms | 14.4 / 13.0 ms |
+| `netcam recv` (Rust) | 13.7 / 11.0 ms | 16.2 / 15.7 ms |
+
+The two are equal within noise. The whole machine was slower than in the
+morning table above: the network-only baseline was 9.9 ms against 3.9 ms, with
+the same code. Compare rows within one table, not across tables. Before the
+conversion was multithreaded, the Rust receiver was about 5.7 ms slower.
+
 ### Gotchas found: getting desktop Chrome to see the camera
 
 Headless Chrome reads V4L2 directly and saw `netcam` at once. The user's
@@ -182,7 +252,8 @@ desktop Chrome did not, at first. Three separate causes:
 
 For a real install: start the writer (with a "no signal" frame) at boot from a
 systemd unit, before the desktop session and PipeWire start. Then the device is
-a camera from the moment anything looks for it.
+a camera from the moment anything looks for it. **`netcam recv` and
+`packaging/linux/` now do exactly this.**
 
 ### Gotcha found: ffmpeg's MJPEG → GStreamer RTP depay
 
@@ -383,11 +454,15 @@ but LemurCam needs H.264.
 1. Wire in the real Logitech camera on pi-bot (packages, by-id path, passthrough)
    and confirm the image and the quant-table behaviour.
 2. Glass-to-glass latency with the real camera (stopwatch test).
-3. Turn `netcam-recv` into a real service: keep-alive frames, reconnect, systemd
-   unit, mDNS discovery.
-4. macOS: try LemurCam against an RTSP sender first, or the OBS /
-   pyvirtualcam route. Write our own Camera Extension only if neither fits (it
-   needs a paid Apple Developer account).
+3. Linux service: done (`netcam recv` + `packaging/linux/`). Still to do: run
+   `install.sh` and confirm Chrome sees the camera after a reboot, with no
+   restarts; mDNS discovery of senders; a `.deb`; hardware JPEG decode if CPU
+   matters.
+4. macOS backend in this repo: a `netcam.app` with a Swift Camera Extension,
+   following LemurCam's source+sink pattern (MIT). It reuses the Rust core
+   (built as a static library) for network, depacketizing and decode, so the
+   stream logic is not written twice. Needs a paid Apple Developer account
+   for signing.
 5. Wi-Fi Direct link: bring up the P2P group, then re-measure bandwidth, loss and
    latency.
 6. Optional: try Zoom and Cheese on Linux. They use the same V4L2 path that Chrome

@@ -1,0 +1,12 @@
+[package]
+name = "netcam"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+lexopt = "0.3.2"
+libc = "0.2.191"
+socket2 = "0.6.5"
+zune-core = "0.5.4"
+zune-jpeg = "0.5.15"
