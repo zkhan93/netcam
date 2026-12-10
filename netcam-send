@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# netcam-send: stream a live test pattern as RTP/JPEG (MJPEG) over UDP.
+#
+#   ./netcam-send [HOST] [PORT] [WIDTHxHEIGHT] [FPS]
+#   ./netcam-send 127.0.0.1 5000 1280x720 30
+#
+# MJPEG is chosen because the Logitech USB webcam outputs MJPEG natively,
+# so the real sender can forward the camera's JPEGs without re-encoding.
+set -euo pipefail
+
+HOST=${1:-127.0.0.1}
+PORT=${2:-5000}
+SIZE=${3:-1280x720}
+FPS=${4:-30}
+W=${SIZE%x*}
+H=${SIZE#*x}
+
+exec gst-launch-1.0 -e \
+  videotestsrc is-live=true pattern=smpte \
+  ! "video/x-raw,format=I420,width=$W,height=$H,framerate=$FPS/1" \
+  ! clockoverlay time-format="netcam %H:%M:%S" font-desc="Sans 36" \
+  ! jpegenc quality=85 \
+  ! rtpjpegpay mtu=1400 \
+  ! udpsink host="$HOST" port="$PORT" sync=false async=false

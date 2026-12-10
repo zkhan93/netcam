@@ -1,0 +1,55 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>netcam getUserMedia test</title>
+<style>body{font:14px sans-serif;margin:1em}video{max-width:100%;background:#000}select,button{font:inherit}</style>
+<h1>netcam getUserMedia test</h1>
+<p>Lists the cameras this browser sees and opens the one whose name contains "netcam"
+(or whichever you pick in the list).</p>
+<button id="go">List cameras</button>
+<select id="pick"></select>
+<button id="open" disabled>Open selected</button>
+<pre id="log"></pre>
+<video id="v" autoplay playsinline muted></video>
+<script>
+const $ = (id) => document.getElementById(id);
+const log = (s) => { $('log').textContent += s + '\n'; console.log('netcam-test: ' + s); };
+window.onunhandledrejection = (e) => log('error: ' + e.reason);
+let current;
+
+async function list() {
+  // Labels are only filled in while the page holds camera permission,
+  // so enumerate while the temporary stream is still open.
+  const tmp = await navigator.mediaDevices.getUserMedia({ video: true });
+  const cams = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput');
+  tmp.getTracks().forEach((t) => t.stop());
+  $('pick').innerHTML = '';
+  cams.forEach((d, i) => {
+    log(`camera ${i}: "${d.label}" id=${d.deviceId.slice(0, 12)}`);
+    $('pick').add(new Option(d.label || `camera ${i} (no label)`, d.deviceId));
+  });
+  const net = cams.find((d) => /netcam/i.test(d.label));
+  if (net) $('pick').value = net.deviceId;
+  else log('no camera label contains "netcam": pick one from the list');
+  $('open').disabled = cams.length === 0;
+  return !!net;
+}
+
+async function open() {
+  if (current) current.getTracks().forEach((t) => t.stop());
+  current = await navigator.mediaDevices.getUserMedia({ video: { deviceId: { exact: $('pick').value } } });
+  const tr = current.getVideoTracks()[0];
+  const st = tr.getSettings();
+  log(`opened "${tr.label}" ${st.width}x${st.height} @ ${st.frameRate} fps`);
+  const v = $('v');
+  v.srcObject = current;
+  let n = 0;
+  const tick = () => { n++; v.requestVideoFrameCallback(tick); };
+  v.requestVideoFrameCallback(tick);
+  setTimeout(() => log(`frames shown in 3 s: ${n}`), 3000);
+}
+
+$('go').onclick = async () => { if (await list()) await open(); };
+$('open').onclick = open;
+// file://.../webcam-test.html#auto runs without a click (used for headless checks)
+if (location.hash === '#auto') $('go').click();
+</script>

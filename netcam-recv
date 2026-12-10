@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# netcam-recv: receive the RTP/JPEG stream and write it into a v4l2loopback
+# device, so every app on this machine sees it as a webcam.
+#
+#   ./netcam-recv [PORT] [DEVICE]
+#   ./netcam-recv 5000 /dev/video10     # into the loopback webcam
+#   ./netcam-recv 5000 window           # debug: show in a window instead
+#   ./netcam-recv 5000 null             # debug: decode and discard
+#
+# The loopback device must exist first (see README: sudo modprobe v4l2loopback ...).
+set -euo pipefail
+
+PORT=${1:-5000}
+DEV=${2:-/dev/video10}
+
+case "$DEV" in
+  window) SINK="autovideosink sync=false" ;;
+  null)   SINK="fakesink sync=false" ;;
+  *)
+    if [ ! -e "$DEV" ]; then
+      echo "netcam-recv: $DEV does not exist; load v4l2loopback first (see README)" >&2
+      exit 1
+    fi
+    # YUY2 is the format browsers (Chrome/Firefox), Zoom and Cheese all accept.
+    SINK="video/x-raw,format=YUY2 ! v4l2sink device=$DEV sync=false"
+    ;;
+esac
+
+# No rtpjitterbuffer: on a LAN / direct link that is the lowest-latency choice.
+# buffer-size: a 720p JPEG is ~100 KB = ~80 packets per frame; give the socket room.
+exec gst-launch-1.0 -e \
+  udpsrc port="$PORT" buffer-size=4194304 \
+    caps="application/x-rtp,media=video,encoding-name=JPEG,payload=26,clock-rate=90000" \
+  ! rtpjpegdepay \
+  ! jpegdec \
+  ! videoconvert \
+  ! $SINK
