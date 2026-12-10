@@ -502,11 +502,13 @@ but LemurCam needs H.264.
 
 ## Left to do
 
-1. **Pi:** run `packaging/pi/deploy.sh pi-bot` to install the sender as a boot
-   service. Until now it has only run by hand.
-2. **Linux laptop:** re-run `sudo packaging/linux/install.sh` to pick up the
-   subscribing receiver. The installed service is from before subscriptions,
-   so it doesn't ask the Pi to stream.
+1. Done 2026-12-10: both services installed (`netcam-send` on pi-bot, `netcam`
+   on this laptop). With nothing configured, the laptop found the Pi by
+   broadcast. The Pi streams the C920 at 29.4 fps (43–46 Mbit/s) and the laptop
+   writes 29.2 fps into `/dev/video10`, with 1 lost frame at startup and none
+   after. Still to check: after a reboot of both, the camera comes up with no
+   manual steps.
+2. (merged into 1)
 3. **macOS:** first build on a Mac (`macos/README.md`), then fix what the
    compiler and signing find. Check Local Network privacy for the extension.
 4. Glass-to-glass latency with the real camera (stopwatch test). End-to-end
