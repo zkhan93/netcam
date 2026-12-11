@@ -1,6 +1,6 @@
 //! netcam: share a camera over the network and show it as a native webcam.
 
-use netcam::{camera, capture, control, frame, recv, send};
+use netcam::{audio, camera, capture, control, frame, recv, send};
 
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::time::Duration;
@@ -13,6 +13,7 @@ netcam - share a camera over the network as a native webcam
 USAGE:
     netcam send [OPTIONS]               (on the computer with the camera)
     netcam recv [OPTIONS]               (on each computer that wants the webcam)
+    netcam mic [OPTIONS]                (Linux, per user: the camera's mic as a microphone)
 
 Receivers subscribe to the sender (heartbeat to its UDP control port every
 second); the sender streams to all subscribers and closes the camera when
@@ -28,6 +29,10 @@ SEND OPTIONS:
     --size WxH       capture size to ask the camera for       [default: 1280x720]
     --fps N          capture frame rate to ask for            [default: 30]
     --mtu N          max RTP packet size in bytes             [default: 1400]
+    --source none    send no video (microphone only)
+    --mic MIC        'auto' = the camera's own mic, an ALSA device such as
+                     hw:CARD=C920,DEV=0, 'test' (clicks), or 'none' [default: auto]
+    --mic-rate N, --mic-channels N   override the mic format [default: the mic's best]
     --allow-slow-exposure  let the camera drop its frame rate in dim light
                      (brighter picture; netcam keeps the rate steady by default)
 
@@ -41,6 +46,12 @@ RECV OPTIONS:
     --size WxH       camera resolution apps see                [default: 1280x720]
     --fps N          camera frame rate apps see                [default: 30]
     --idle-ms N      show 'no signal' after N ms silence       [default: 1000]
+
+MIC OPTIONS (netcam mic):
+    --from HOST[:PORT]  sender to subscribe to             [default: broadcast]
+    --port N         UDP port for the audio stream            [default: 5002]
+    --latency-ms N   jitter buffer: lower = faster, higher = safer on Wi-Fi [default: 10]
+    --name TEXT      name apps show for the microphone        [default: netcam mic]
 
     -v, --verbose    log every problem
     -h, --help       this help
@@ -64,6 +75,12 @@ fn main() -> Result<()> {
     let mut slow_exposure = false;
     let mut from: Option<String> = None;
     let mut control_port = control::DEFAULT_PORT;
+    let mut mic = "auto".to_string();
+    let mut mic_rate: Option<u32> = None;
+    let mut mic_channels: Option<u16> = None;
+    let mut port: Option<u16> = None;
+    let mut latency_ms = 10u32;
+    let mut name = "netcam mic".to_string();
 
     while let Some(arg) = p.next()? {
         match arg {
@@ -86,6 +103,12 @@ fn main() -> Result<()> {
             Long("mtu") => mtu = p.value()?.parse()?,
             Long("allow-slow-exposure") => slow_exposure = true,
             Long("from") => from = Some(p.value()?.string()?),
+            Long("mic") => mic = p.value()?.string()?,
+            Long("mic-rate") => mic_rate = Some(p.value()?.parse()?),
+            Long("mic-channels") => mic_channels = Some(p.value()?.parse()?),
+            Long("port") => port = Some(p.value()?.parse()?),
+            Long("latency-ms") => latency_ms = p.value()?.parse()?,
+            Long("name") => name = p.value()?.string()?,
             Long("control-port") => control_port = p.value()?.parse()?,
             Short('v') | Long("verbose") => verbose = true,
             Value(v) if cmd.is_none() => cmd = Some(v.string()?),
@@ -114,9 +137,25 @@ fn main() -> Result<()> {
                 .iter()
                 .map(|t| resolve(t))
                 .collect::<Result<Vec<SocketAddr>>>()?;
-            let mut factory = || open_source(&source, size, fps, !slow_exposure);
-            send::run(&send::Config { to, control_port, mtu, verbose }, &mut factory)
+            let video: Option<Box<send::SourceFactory>> = if source == "none" {
+                None
+            } else {
+                let source = source.clone();
+                Some(Box::new(move || open_source(&source, size, fps, !slow_exposure)))
+            };
+            let audio = audio_factory(&mic, &source, mic_rate, mic_channels)?;
+            if video.is_none() && audio.is_none() {
+                bail!("nothing to send: --source none and no microphone");
+            }
+            send::run(&send::Config { to, control_port, mtu, verbose }, video, audio)
         }
+        #[cfg(target_os = "linux")]
+        Some("mic") => netcam::mic::run(&netcam::mic::Config {
+            from,
+            port: port.unwrap_or(control::DEFAULT_AUDIO_PORT),
+            latency_ms,
+            name,
+        }),
         _ => {
             eprint!("{HELP}");
             std::process::exit(2);
@@ -135,6 +174,64 @@ fn resolve(t: &str) -> Result<SocketAddr> {
         .with_context(|| format!("resolving {t}"))?
         .next()
         .with_context(|| format!("no address for {t}"))
+}
+
+/// What `netcam send` captures audio from (`--mic`).
+fn audio_factory(
+    mic: &str,
+    source: &str,
+    rate: Option<u32>,
+    channels: Option<u16>,
+) -> Result<Option<Box<send::AudioFactory>>> {
+    match mic {
+        "none" => Ok(None),
+        "test" => {
+            let (r, c) = (rate.unwrap_or(48000), channels.unwrap_or(2));
+            eprintln!("netcam: microphone: test clicks, {r} Hz {c} ch");
+            Ok(Some(Box::new(move || Ok(Box::new(audio::ClickTrack::new(r, c)) as Box<dyn audio::AudioSource>))))
+        }
+        _ => {
+            #[cfg(target_os = "linux")]
+            {
+                let device = if mic == "auto" {
+                    // The microphone built into the camera being sent.
+                    let cam = match source {
+                        "test" | "none" => None,
+                        "auto" => capture::linux::find_usb_camera().ok(),
+                        path => Some(path.to_string()),
+                    };
+                    match cam.as_deref().and_then(audio::camera_mic_device) {
+                        Some(d) => d,
+                        None => {
+                            eprintln!("netcam: microphone: none (the camera has no mic; use --mic DEVICE)");
+                            return Ok(None);
+                        }
+                    }
+                } else {
+                    mic.to_string()
+                };
+                eprintln!("netcam: microphone: {device}");
+                let mut known = rate.zip(channels);
+                Ok(Some(Box::new(move || {
+                    let (r, c) = match known {
+                        Some(rc) => rc,
+                        None => {
+                            let (pr, pc) = audio::probe_alsa(&device)?;
+                            let rc = (rate.unwrap_or(pr), channels.unwrap_or(pc));
+                            known = Some(rc);
+                            rc
+                        }
+                    };
+                    Ok(Box::new(audio::Arecord::open(&device, r, c)?) as Box<dyn audio::AudioSource>)
+                })))
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (source, rate, channels);
+                bail!("microphone capture is Linux-only for now; use --mic test or none")
+            }
+        }
+    }
 }
 
 fn open_source(source: &str, size: frame::Size, fps: u32, steady_fps: bool) -> Result<Box<dyn capture::FrameSource>> {

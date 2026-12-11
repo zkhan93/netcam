@@ -1,0 +1,16 @@
+[Unit]
+Description=netcam mic: the network camera's microphone as the input "netcam mic"
+# Per-user service: PipeWire runs in the user's session.
+After=pipewire.service
+Wants=pipewire.service
+
+[Service]
+# Extra options (e.g. --latency-ms 10, --from 192.168.1.104) in ~/.config/netcam/mic.env:
+#   NETCAM_MIC_ARGS="--latency-ms 10"
+EnvironmentFile=-%h/.config/netcam/mic.env
+ExecStart=/usr/local/bin/netcam mic $NETCAM_MIC_ARGS
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

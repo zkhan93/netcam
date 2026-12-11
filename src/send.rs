@@ -1,91 +1,207 @@
-//! Send loop: camera (or test pattern) JPEG frames -> RTP/JPEG -> UDP.
-//! No decode or re-encode of camera frames.
+//! `netcam send`: camera JPEG frames and microphone audio -> RTP -> UDP.
+//! No decode or re-encode of camera frames; audio is uncompressed.
 //!
-//! Receivers subscribe by sending a heartbeat to the sender's control port
-//! (UDP 5001) every second; the sender streams to every receiver heard from in
-//! the last few seconds, from that same port. With nobody subscribed the camera
-//! is closed (LED off, no Wi-Fi traffic). `--to` adds always-on receivers.
+//! Receivers subscribe with heartbeats to the control port (UDP 5001; see
+//! `control.rs`). Video and audio have separate subscriber lists, and each
+//! device is open only while someone subscribes to it (camera LED off, mic
+//! closed, no Wi-Fi traffic otherwise). `--to` adds always-on video receivers.
 
 use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
+use crate::audio::{self, AudioSource};
 use crate::capture::FrameSource;
-use crate::control;
+use crate::control::{self, AudioFormat, Message};
 use crate::rtpjpeg_pay::{Packetizer, parse};
 
 pub struct Config {
-    /// Always-on receivers, in addition to subscribers.
+    /// Always-on video receivers, in addition to subscribers.
     pub to: Vec<SocketAddr>,
     pub control_port: u16,
     pub mtu: usize,
     pub verbose: bool,
 }
 
-pub type SourceFactory<'a> = dyn FnMut() -> Result<Box<dyn FrameSource>> + 'a;
+pub type SourceFactory = dyn FnMut() -> Result<Box<dyn FrameSource>> + Send;
+pub type AudioFactory = dyn FnMut() -> Result<Box<dyn AudioSource>> + Send;
 
-struct Subscribers {
-    seen: HashMap<SocketAddr, Instant>,
+#[derive(Default)]
+struct Subs {
+    video: HashMap<SocketAddr, Instant>,
+    audio: HashMap<SocketAddr, Instant>,
+    audio_format: Option<AudioFormat>,
 }
 
-impl Subscribers {
-    /// Read every pending heartbeat without blocking. The socket itself stays
-    /// blocking so RTP sends wait for buffer space instead of failing.
-    fn drain(&mut self, sock: &UdpSocket) {
-        let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 64];
-        let s = socket2::SockRef::from(sock);
-        while let Ok((n, from)) = s.recv_from_with_flags(&mut buf, libc::MSG_DONTWAIT) {
-            let Some(from) = from.as_socket() else { continue };
-            // SAFETY: recv initialised the first n bytes.
-            let msg = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, n) };
-            if control::is_heartbeat(msg) && self.seen.insert(from, Instant::now()).is_none() {
-                eprintln!("netcam: receiver {from} subscribed");
-            }
-        }
-        let before: Vec<SocketAddr> = self.seen.keys().copied().collect();
-        self.seen.retain(|_, t| t.elapsed() < control::EXPIRY);
-        for a in before {
-            if !self.seen.contains_key(&a) {
-                eprintln!("netcam: receiver {a} left");
-            }
-        }
-    }
-}
+type Hub = Arc<Mutex<Subs>>;
 
-pub fn run(cfg: &Config, open_source: &mut SourceFactory) -> Result<()> {
-    let sock = UdpSocket::bind(("0.0.0.0", cfg.control_port))
-        .with_context(|| format!("binding control port {}", cfg.control_port))?;
-    let _ = socket2::SockRef::from(&sock).set_send_buffer_size(4 << 20);
+fn ssrc() -> u32 {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .subsec_nanos();
-    let mut pay = Packetizer::new(std::process::id().wrapping_mul(2654435761) ^ nanos, cfg.mtu);
-    let start = Instant::now();
-    let mut subs = Subscribers { seen: HashMap::new() };
-    let mut frame = Vec::with_capacity(512 * 1024);
+    std::process::id().wrapping_mul(2654435761) ^ nanos
+}
+
+/// Reads heartbeats, keeps both subscriber lists fresh, answers audio
+/// subscribers with the audio format.
+fn control_loop(sock: Arc<UdpSocket>, hub: Hub, audio_enabled: bool) {
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
+    let mut buf = [0u8; 128];
+    loop {
+        let got = sock.recv_from(&mut buf);
+        let mut guard = hub.lock().unwrap();
+        let s = &mut *guard;
+        if let Ok((n, from)) = got {
+            match control::parse(&buf[..n]) {
+                Some(Message::SubscribeVideo) => {
+                    if s.video.insert(from, Instant::now()).is_none() {
+                        eprintln!("netcam: video receiver {from} subscribed");
+                    }
+                }
+                Some(Message::SubscribeAudio { port }) if audio_enabled => {
+                    let to = SocketAddr::new(from.ip(), port);
+                    if s.audio.insert(to, Instant::now()).is_none() {
+                        eprintln!("netcam: audio receiver {to} subscribed");
+                    }
+                    if let Some(f) = s.audio_format {
+                        let _ = sock.send_to(&control::encode(&Message::Audio(f)), from);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (kind, map) in [("video", &mut s.video), ("audio", &mut s.audio)] {
+            map.retain(|a, t| {
+                let keep = t.elapsed() < control::EXPIRY;
+                if !keep {
+                    eprintln!("netcam: {kind} receiver {a} left");
+                }
+                keep
+            });
+        }
+    }
+}
+
+pub fn run(cfg: &Config, video: Option<Box<SourceFactory>>, audio: Option<Box<AudioFactory>>) -> Result<()> {
+    let sock = UdpSocket::bind(("0.0.0.0", cfg.control_port))
+        .with_context(|| format!("binding control port {}", cfg.control_port))?;
+    let _ = socket2::SockRef::from(&sock).set_send_buffer_size(4 << 20);
+    let sock = Arc::new(sock);
+    let hub: Hub = Arc::default();
 
     eprintln!(
-        "netcam: waiting for receivers on UDP {}{}",
+        "netcam: waiting for receivers on UDP {} (video: {}, audio: {}){}",
         cfg.control_port,
-        if cfg.to.is_empty() { String::new() } else { format!(", always sending to {:?}", cfg.to) }
+        if video.is_some() { "yes" } else { "no" },
+        if audio.is_some() { "yes" } else { "no" },
+        if cfg.to.is_empty() { String::new() } else { format!(", always sending video to {:?}", cfg.to) }
     );
+
+    {
+        let (sock, hub, a) = (sock.clone(), hub.clone(), audio.is_some());
+        std::thread::Builder::new().name("control".into()).spawn(move || control_loop(sock, hub, a))?;
+    }
+    let audio_thread = match audio {
+        Some(open) => {
+            let (sock, hub) = (sock.clone(), hub.clone());
+            Some(std::thread::Builder::new().name("audio".into()).spawn(move || audio_loop(sock, hub, open))?)
+        }
+        None => None,
+    };
+    match video {
+        Some(open) => video_loop(cfg, &sock, &hub, open),
+        None => {
+            if let Some(t) = audio_thread {
+                let _ = t.join();
+            }
+            Ok(())
+        }
+    }
+}
+
+fn audio_loop(sock: Arc<UdpSocket>, hub: Hub, mut open: Box<AudioFactory>) {
+    let mut seq: u16 = 0;
+    let mut ts: u32 = 0;
+    let id = ssrc() ^ 0x5a5a_5a5a;
+    let mut pkt = Vec::with_capacity(1600);
+    let mut targets: Vec<SocketAddr> = Vec::new();
+    loop {
+        while hub.lock().unwrap().audio.is_empty() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let mut src = match open() {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("netcam: cannot open microphone: {e:#}; retrying in 5 s");
+                std::thread::sleep(Duration::from_secs(5));
+                continue;
+            }
+        };
+        let f = src.format();
+        eprintln!("netcam: microphone on: L16 {} Hz, {} ch, {} ms packets", f.rate, f.channels, f.ptime_ms);
+        // Receivers learn the format from the reply to their next heartbeat.
+        hub.lock().unwrap().audio_format = Some(f);
+        let mut buf = vec![0u8; f.bytes_per_packet()];
+        let mut first = true;
+        let (mut packets, mut stats_at) = (0u64, Instant::now() + Duration::from_secs(10));
+        loop {
+            if let Err(e) = src.read_packet(&mut buf) {
+                eprintln!("netcam: {e:#}");
+                std::thread::sleep(Duration::from_secs(1));
+                break;
+            }
+            {
+                let s = hub.lock().unwrap();
+                if s.audio.is_empty() {
+                    eprintln!("netcam: no audio receivers left, microphone off");
+                    break;
+                }
+                targets.clear();
+                targets.extend(s.audio.keys().copied());
+            }
+            audio::rtp_l16(seq, ts, id, first, &buf, &mut pkt);
+            first = false;
+            seq = seq.wrapping_add(1);
+            ts = ts.wrapping_add(f.frames_per_packet() as u32);
+            for t in &targets {
+                let _ = sock.send_to(&pkt, t);
+            }
+            packets += 1;
+            if Instant::now() >= stats_at {
+                eprintln!(
+                    "netcam: audio {:.0} packets/s, {:.2} Mbit/s per receiver, {} receivers",
+                    packets as f64 / 10.0,
+                    packets as f64 * pkt.len() as f64 * 8.0 / 10.0 / 1e6,
+                    targets.len()
+                );
+                packets = 0;
+                stats_at = Instant::now() + Duration::from_secs(10);
+            }
+        }
+        drop(src);
+    }
+}
+
+fn video_loop(cfg: &Config, sock: &UdpSocket, hub: &Hub, mut open: Box<SourceFactory>) -> Result<()> {
+    let mut pay = Packetizer::new(ssrc(), cfg.mtu);
+    let start = Instant::now();
+    let mut frame = Vec::with_capacity(512 * 1024);
+    let mut targets: Vec<SocketAddr> = Vec::new();
 
     loop {
         // Idle: camera closed until someone wants the picture.
-        while cfg.to.is_empty() && subs.seen.is_empty() {
+        while cfg.to.is_empty() && hub.lock().unwrap().video.is_empty() {
             std::thread::sleep(Duration::from_millis(100));
-            subs.drain(&sock);
         }
-
-        let mut src = match open_source() {
+        let mut src = match open() {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("netcam: cannot open source: {e:#}; retrying in 2 s");
+                eprintln!("netcam: cannot open camera: {e:#}; retrying in 2 s");
                 std::thread::sleep(Duration::from_secs(2));
-                subs.drain(&sock);
                 continue;
             }
         };
@@ -94,10 +210,15 @@ pub fn run(cfg: &Config, open_source: &mut SourceFactory) -> Result<()> {
         let mut stats_at = Instant::now() + Duration::from_secs(10);
         let mut first = true;
         loop {
-            subs.drain(&sock);
-            if cfg.to.is_empty() && subs.seen.is_empty() {
-                eprintln!("netcam: no receivers left, camera off");
-                break;
+            {
+                let s = hub.lock().unwrap();
+                if cfg.to.is_empty() && s.video.is_empty() {
+                    eprintln!("netcam: no video receivers left, camera off");
+                    break;
+                }
+                targets.clear();
+                targets.extend(cfg.to.iter().copied());
+                targets.extend(s.video.keys().copied());
             }
             let cap = match src.next_frame(&mut frame) {
                 Ok(c) => c,
@@ -130,7 +251,7 @@ pub fn run(cfg: &Config, open_source: &mut SourceFactory) -> Result<()> {
             // 90 kHz RTP clock from the capture time.
             let ts = ((cap.at - start).as_micros() * 9 / 100) as u32;
             pay.packetize(&info, ts, |pkt| {
-                for to in cfg.to.iter().chain(subs.seen.keys()) {
+                for to in &targets {
                     if sock.send_to(pkt, to).is_err() {
                         send_errors += 1;
                     }
@@ -145,7 +266,7 @@ pub fn run(cfg: &Config, open_source: &mut SourceFactory) -> Result<()> {
                     "netcam: {:.1} fps, {:.1} Mbit/s per receiver, {} receivers, {} frames skipped, {} send errors",
                     frames as f64 / 10.0,
                     bytes as f64 * 8.0 / 10.0 / 1e6,
-                    cfg.to.len() + subs.seen.len(),
+                    targets.len(),
                     bad,
                     send_errors
                 );

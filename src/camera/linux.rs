@@ -15,6 +15,8 @@ pub struct Loopback {
     file: File,
     size: Size,
     pub card: String,
+    /// Readers reported by v4l2loopback; None if the module can't tell us.
+    readers: Option<u32>,
 }
 
 impl Loopback {
@@ -62,7 +64,43 @@ impl Loopback {
         parm.parm.inner.denominator = fps;
         let _ = v4l2::ioctl(fd, v4l2::VIDIOC_S_PARM, &mut parm);
 
-        Ok(Self { file, size, card })
+        // Ask v4l2loopback to tell us how many apps are reading (and the
+        // current count right away). Older modules lack this: then we assume
+        // someone is always watching.
+        let mut sub: v4l2::EventSubscription = v4l2::zeroed();
+        sub.type_ = v4l2::EVENT_PRI_CLIENT_USAGE;
+        sub.flags = v4l2::EVENT_SUB_FL_SEND_INITIAL;
+        let readers = v4l2::ioctl(fd, v4l2::VIDIOC_SUBSCRIBE_EVENT, &mut sub).ok().map(|_| 0);
+
+        let mut me = Self { file, size, card, readers };
+        me.poll_events();
+        Ok(me)
+    }
+
+    /// Drain pending client-usage events without blocking.
+    fn poll_events(&mut self) {
+        if self.readers.is_none() {
+            return;
+        }
+        let fd = self.file.as_raw_fd();
+        loop {
+            let mut p = libc::pollfd { fd, events: libc::POLLPRI, revents: 0 };
+            if unsafe { libc::poll(&mut p, 1, 0) } <= 0 || p.revents & libc::POLLPRI == 0 {
+                return;
+            }
+            let mut ev: v4l2::Event = v4l2::zeroed();
+            if v4l2::ioctl(fd, v4l2::VIDIOC_DQEVENT, &mut ev).is_err() {
+                return;
+            }
+            if ev.type_ == v4l2::EVENT_PRI_CLIENT_USAGE {
+                let d = unsafe { ev.u.data };
+                let n = u32::from_ne_bytes([d[0], d[1], d[2], d[3]]);
+                if self.readers != Some(n) {
+                    eprintln!("netcam: {n} app(s) using the camera");
+                }
+                self.readers = Some(n);
+            }
+        }
     }
 }
 
@@ -73,5 +111,10 @@ impl CameraOutput for Loopback {
 
     fn write_frame(&mut self, yuyv: &[u8]) -> Result<()> {
         self.file.write_all(yuyv).context("writing frame to loopback device")
+    }
+
+    fn in_use(&mut self) -> bool {
+        self.poll_events();
+        self.readers.is_none_or(|n| n > 0)
     }
 }

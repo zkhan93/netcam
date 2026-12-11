@@ -2,7 +2,7 @@
 //! go quiet: while no stream arrives it shows a "no signal" card at the
 //! configured frame rate, so apps keep the camera open and listed.
 
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -32,55 +32,6 @@ pub struct Config {
     pub verbose: bool,
     /// When set to true, `run` returns (used by the C API's stop call).
     pub stop: Option<Arc<AtomicBool>>,
-}
-
-/// Sends the subscription heartbeat to the sender, re-resolving its name now
-/// and then (DHCP, mDNS names, a Pi that moves networks).
-struct Subscription {
-    target: String,
-    addr: Option<SocketAddr>,
-    resolved_at: Option<Instant>,
-    next: Instant,
-    warned: bool,
-}
-
-impl Subscription {
-    fn new(from: &str) -> Self {
-        let target = if from.rsplit_once(':').is_some_and(|(_, p)| p.parse::<u16>().is_ok()) {
-            from.to_string()
-        } else {
-            format!("{from}:{}", control::DEFAULT_PORT)
-        };
-        Self { target, addr: None, resolved_at: None, next: Instant::now(), warned: false }
-    }
-
-    fn tick(&mut self, sock: &std::net::UdpSocket) {
-        let now = Instant::now();
-        if now < self.next {
-            return;
-        }
-        self.next = now + control::INTERVAL;
-        if self.resolved_at.is_none_or(|t| now - t > Duration::from_secs(30)) || self.addr.is_none() {
-            self.resolved_at = Some(now);
-            match self.target.to_socket_addrs().map(|mut a| a.find(|a| a.is_ipv4())) {
-                Ok(Some(a)) => {
-                    if self.addr != Some(a) {
-                        eprintln!("netcam: subscribing to {} ({a})", self.target);
-                    }
-                    self.addr = Some(a);
-                    self.warned = false;
-                }
-                _ if !self.warned => {
-                    eprintln!("netcam: cannot resolve {} yet; will keep trying", self.target);
-                    self.warned = true;
-                }
-                _ => {}
-            }
-        }
-        if let Some(a) = self.addr {
-            let _ = sock.send_to(control::HEARTBEAT, a);
-        }
-    }
 }
 
 /// Bind the receive socket (fails if another receiver already has the port).
@@ -114,11 +65,10 @@ pub fn run_with_socket(cfg: &Config, sock: std::net::UdpSocket, cam: &mut dyn Ca
     let mut stats_at = Instant::now() + Duration::from_secs(10);
     let mut frames_since = 0u64;
     let mut signal = false;
-    let target = cfg.from.clone().unwrap_or_else(|| format!("255.255.255.255:{}", control::DEFAULT_PORT));
     if cfg.from.is_none() {
         sock.set_broadcast(true)?;
     }
-    let mut sub = Some(Subscription::new(&target));
+    let mut sub = Some(control::Subscription::new(cfg.from.as_deref(), control::Message::SubscribeVideo));
     let (mut t_decode, mut t_convert, mut t_write) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
 
     eprintln!(
@@ -130,7 +80,11 @@ pub fn run_with_socket(cfg: &Config, sock: std::net::UdpSocket, cam: &mut dyn Ca
         if cfg.stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)) {
             return Ok(());
         }
-        if let Some(s) = sub.as_mut() {
+        // Ask for video only while an app is actually using the camera, so the
+        // sender's camera (and the Wi-Fi) are idle otherwise.
+        if let Some(s) = sub.as_mut()
+            && cam.in_use()
+        {
             s.tick(&sock);
         }
         let now = Instant::now();

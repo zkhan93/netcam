@@ -110,6 +110,36 @@ pub struct Control {
 /// UVC "exposure, auto priority": lets the camera drop its frame rate in dim light.
 pub const CID_EXPOSURE_AUTO_PRIORITY: u32 = 0x009a_0903;
 
+/// v4l2loopback's private event: how many readers have the device open
+/// (V4L2_EVENT_PRIVATE_START + 0x08E00000 + 1; payload: u32 count).
+pub const EVENT_PRI_CLIENT_USAGE: u32 = 0x0800_0000 + 0x08E0_0000 + 1;
+pub const EVENT_SUB_FL_SEND_INITIAL: u32 = 1;
+
+#[repr(C)]
+pub struct EventSubscription {
+    pub type_: u32,
+    pub id: u32,
+    pub flags: u32,
+    pub reserved: [u32; 5],
+}
+
+#[repr(C)]
+pub struct Event {
+    pub type_: u32,
+    pub u: EventData,
+    pub pending: u32,
+    pub sequence: u32,
+    pub timestamp: libc::timespec,
+    pub id: u32,
+    pub reserved: [u32; 8],
+}
+
+#[repr(C)]
+pub union EventData {
+    pub data: [u8; 64],
+    _align: [i64; 0], // the kernel union contains __s64 members
+}
+
 #[repr(C)]
 pub struct RequestBuffers {
     pub count: u32,
@@ -174,6 +204,8 @@ pub const VIDIOC_STREAMON: libc::c_ulong = ioc(W, 18, size_of::<libc::c_int>());
 pub const VIDIOC_STREAMOFF: libc::c_ulong = ioc(W, 19, size_of::<libc::c_int>());
 pub const VIDIOC_S_PARM: libc::c_ulong = ioc(RW, 22, size_of::<StreamParm>());
 pub const VIDIOC_S_CTRL: libc::c_ulong = ioc(RW, 28, size_of::<Control>());
+pub const VIDIOC_DQEVENT: libc::c_ulong = ioc(R, 89, size_of::<Event>());
+pub const VIDIOC_SUBSCRIBE_EVENT: libc::c_ulong = ioc(W, 90, size_of::<EventSubscription>());
 
 /// `ioctl` that retries on EINTR and turns failure into an io::Error.
 pub fn ioctl<T>(fd: RawFd, req: libc::c_ulong, arg: &mut T) -> std::io::Result<()> {
@@ -219,6 +251,9 @@ mod tests {
             assert_eq!(size_of::<Buffer>(), 88);
             assert_eq!(VIDIOC_S_FMT, 0xC0D0_5605_u32 as libc::c_ulong);
             assert_eq!(VIDIOC_DQBUF, 0xC058_5611_u32 as libc::c_ulong);
+            assert_eq!(size_of::<Event>(), 136);
+            assert_eq!(VIDIOC_DQEVENT, 0x8088_5659_u32 as libc::c_ulong);
+            assert_eq!(VIDIOC_SUBSCRIBE_EVENT, 0x4020_565A_u32 as libc::c_ulong);
         }
     }
 }

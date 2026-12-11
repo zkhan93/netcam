@@ -4,12 +4,15 @@
 //! used by the `netcam` command and, through the C API in [`ffi`], by the
 //! macOS Camera Extension.
 
+pub mod audio;
 pub mod camera;
 pub mod capture;
 pub mod control;
 pub mod ffi;
 pub mod frame;
 pub mod jpeg_tables;
+#[cfg(target_os = "linux")]
+pub mod mic;
 pub mod recv;
 pub mod rtp;
 pub mod rtpjpeg;

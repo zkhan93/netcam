@@ -15,6 +15,11 @@ pub trait CameraOutput {
     /// The fixed size every frame must have (YUYV, `size.yuyv_len()` bytes).
     fn size(&self) -> Size;
     fn write_frame(&mut self, yuyv: &[u8]) -> Result<()>;
+    /// Whether any app is using the camera right now. The receiver only asks
+    /// the sender for video while this is true. Default: always.
+    fn in_use(&mut self) -> bool {
+        true
+    }
 }
 
 /// Discards frames; for running the receiver without a camera device.

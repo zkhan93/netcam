@@ -17,6 +17,8 @@ fi
 
 if [ "${1:-}" = --uninstall ]; then
   systemctl disable --now netcam.service 2>/dev/null || true
+  systemctl --global disable netcam-mic.service 2>/dev/null || true
+  rm -f /etc/systemd/user/netcam-mic.service
   rm -f /etc/systemd/system/netcam.service /usr/local/bin/netcam \
         /etc/modprobe.d/netcam.conf /etc/modules-load.d/netcam.conf /etc/default/netcam
   rm -rf /usr/local/share/doc/netcam
@@ -32,6 +34,9 @@ install -m 0755 "$bin" /usr/local/bin/netcam
 install -m 0644 "$here/modprobe-netcam.conf" /etc/modprobe.d/netcam.conf
 install -m 0644 "$here/modules-load-netcam.conf" /etc/modules-load.d/netcam.conf
 install -m 0644 "$here/netcam.service" /etc/systemd/system/netcam.service
+# The microphone runs per user (PipeWire is per user); enabled for every user.
+install -m 0644 "$here/netcam-mic.service" /etc/systemd/user/netcam-mic.service
+systemctl --global enable netcam-mic.service
 install -D -m 0644 "$repo/README.md" /usr/local/share/doc/netcam/README.md
 if [ -n "$from" ]; then
   printf '# Extra arguments for netcam recv (see netcam recv --help)\nNETCAM_RECV_ARGS="--from %s"\n' "$from" > /etc/default/netcam
@@ -55,3 +60,6 @@ systemctl --no-pager --lines=5 status netcam.service || true
 echo
 echo "Installed. The camera \"netcam\" is live now; desktop apps that started"
 echo "before it may need: systemctl --user restart wireplumber (as your user), or a re-login."
+echo
+echo "The microphone \"netcam mic\" starts at your next login. To start it now, as your"
+echo "user (not root):  systemctl --user daemon-reload && systemctl --user restart netcam-mic"
