@@ -314,13 +314,16 @@ static Boolean NM_HasProperty(AudioServerPlugInDriverRef d, AudioObjectID obj, p
         case kAudioDevicePropertyStreams:
         case kAudioObjectPropertyCustomPropertyInfoList:
             return true;
+        // Core Audio asks for these in every scope (input, output, global)
+        // and drops the device if any is missing, even on an input-only
+        // device; the output-scope answers below say "nothing here".
         case kAudioDevicePropertyDeviceCanBeDefaultDevice:
         case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
         case kAudioDevicePropertyLatency:
         case kAudioDevicePropertySafetyOffset:
         case kAudioDevicePropertyPreferredChannelsForStereo:
         case kAudioDevicePropertyPreferredChannelLayout:
-            return IsInput(a);
+            return true;
         }
         return false;
     case kObjectID_Stream:
@@ -491,7 +494,7 @@ static OSStatus NM_GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o
             pthread_mutex_unlock(&gStateMutex);
             RETURN_VALUE(UInt32, running);
         }
-        case kAudioDevicePropertyDeviceCanBeDefaultDevice: RETURN_VALUE(UInt32, 1);
+        case kAudioDevicePropertyDeviceCanBeDefaultDevice: RETURN_VALUE(UInt32, IsInput(a) ? 1 : 0);
         case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice: RETURN_VALUE(UInt32, 0);
         case kAudioDevicePropertyLatency: RETURN_VALUE(UInt32, 0);
         case kAudioDevicePropertySafetyOffset: RETURN_VALUE(UInt32, 0);

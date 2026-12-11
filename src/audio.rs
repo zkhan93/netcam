@@ -83,7 +83,10 @@ impl Arecord {
             .args(["-D", device, "-q", "-t", "raw", "-f", "S16_LE"])
             .args(["-r", &rate.to_string(), "-c", &channels.to_string()])
             .arg(format!("--period-size={period}"))
-            .arg(format!("--buffer-size={}", period * 8))
+            // A roomy ALSA buffer (32 periods = 64 ms) rides out a busy Pi
+            // without overruns; it adds no delay because we read every period
+            // as soon as it's ready.
+            .arg(format!("--buffer-size={}", period * 32))
             .arg("-")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
