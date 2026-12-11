@@ -52,3 +52,24 @@ targets:
         LIBRARY_SEARCH_PATHS: $(SRCROOT)/../target/universal-apple-darwin/release
         OTHER_LDFLAGS: -lnetcam
         SKIP_INSTALL: YES
+  NetcamMic:
+    # Core Audio plug-in: the input device "netcam mic". Installed into
+    # /Library/Audio/Plug-Ins/HAL by install-mic.sh (needs sudo).
+    type: bundle
+    platform: macOS
+    sources: [NetcamMic]
+    preBuildScripts:
+      - name: Build Rust core (libnetcam.a)
+        script: '"$SRCROOT/build-rust.sh"'
+        basedOnDependencyAnalysis: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(NETCAM_BUNDLE_PREFIX).netcam.mic
+        PRODUCT_NAME: netcam-mic
+        WRAPPER_EXTENSION: driver
+        INFOPLIST_FILE: NetcamMic/Info.plist
+        HEADER_SEARCH_PATHS: $(SRCROOT)/../include
+        LIBRARY_SEARCH_PATHS: $(SRCROOT)/../target/universal-apple-darwin/release
+        OTHER_LDFLAGS: -lnetcam -framework CoreAudio -framework CoreFoundation
+        GCC_C_LANGUAGE_STANDARD: c11
+        SKIP_INSTALL: YES
