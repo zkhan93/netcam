@@ -32,10 +32,10 @@ build rather than reuse.
 - **Video only while watched:** the Linux receiver asks the Pi for video only
   while an app has the camera open, so the C920 and the Wi-Fi stay idle
   otherwise.
-- **macOS works (video):** `netcam.app` and its Camera Extension (`macos/`,
-  same Rust core through a C API) are built, signed and installed on the Mac.
-  Teams and Photo Booth show the Pi's camera, on demand. There's no Mac
-  microphone yet: that needs a Core Audio plug-in.
+- **macOS works, camera and mic:** `netcam.app` and its Camera Extension, plus
+  the "netcam mic" Core Audio plug-in (`macos/`, same Rust core through a C
+  API), are built, signed and installed on the Mac. Teams and Photo Booth show
+  the Pi's camera on demand, and the mic works in Teams.
 - Earlier proofs and measurements are further down.
 
 ## Quick start: what to run where

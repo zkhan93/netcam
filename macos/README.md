@@ -22,9 +22,23 @@ Pi's log shows the Mac subscribing when an app opens the camera and leaving
 when it closes, with the C920 turning off in between. The Swift compiled with
 no changes from what was written on Linux.
 
-**No microphone on macOS yet.** Camera extensions are video-only. A Mac input
-device needs a Core Audio **Audio Server Plug-in** (the mechanism BlackHole and
-Loopback use), which isn't built.
+**Microphone: working (2026-12-11).** "netcam mic" is a Core Audio Audio
+Server Plug-in (`NetcamMic/`, installed by `install-mic.sh` into
+/Library/Audio/Plug-Ins/HAL) built on the shared Rust receiver through the
+`netcam_audio_*` C API. It does its own networking: Apple's plug-in sandbox
+allows that when Info.plist declares `AudioServerPlugIn_Network`. It
+subscribes to the Pi's mic only while an app records, and the audio flows in
+Teams.
+
+Lessons from getting Core Audio to publish the device. Its log (`/usr/bin/log`:
+zsh's own `log` builtin shadows it over ssh) showed `ObjectGetPropertyData
+failed 'who?'` and then dropped the device without saying which property.
+The plug-in now logs unknown properties readably. It turned out Core Audio
+needs:
+- the plug-in's box list and clock-device list (empty is fine);
+- the custom-property list on every object (empty);
+- device properties like safety offset, latency and can-be-default
+  answered in **every** scope, output included, even on an input-only device.
 
 ## What you need
 
