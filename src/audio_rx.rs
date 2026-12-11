@@ -105,6 +105,8 @@ pub struct Shared {
     pub packets: AtomicU64,
     /// Worst packet lateness over the last few seconds, in microseconds.
     pub jitter_us: AtomicU32,
+    /// What the reader has buffered (smoothed), in microseconds.
+    pub buffered_us: AtomicU32,
 }
 
 const TAPS: usize = 16;
@@ -216,16 +218,25 @@ impl Reader {
             ring.skip(avail - target);
             self.priming = false;
             self.fill_avg = target as f64;
-        } else if avail > target * 4 + 256 {
-            // A burst (e.g. after a Wi-Fi stall): jump back to the target.
-            ring.skip(avail - target);
         }
 
         // Drift control: hold the buffered amount at the target.
         let buffered = ring.frames_available() as f64 + (self.hist.len() as f64 - self.pos - HALF as f64);
         self.fill_avg += 0.02 * (buffered - self.fill_avg);
+        let slack = (src_rate / 100) as f64; // 10 ms
+        if self.fill_avg > 2.0 * target as f64 + slack {
+            // Sustained excess (a burst after a stall): drop it now instead of
+            // carrying the extra delay for seconds.
+            let excess = (self.fill_avg - target as f64) as usize;
+            ring.skip(excess);
+            self.fill_avg -= excess as f64;
+        }
+        self.shared
+            .buffered_us
+            .store((self.fill_avg * 1e6 / src_rate as f64) as u32, Ordering::Relaxed);
         let err = (self.fill_avg - target as f64) / target as f64;
-        let adj = (0.002 * err).clamp(-0.005, 0.005);
+        // Up to ±1% speed (inaudible on speech) to drain or refill gently.
+        let adj = (0.005 * err).clamp(-0.01, 0.01);
         let step = src_rate as f64 / self.out_rate as f64 * (1.0 + adj);
 
         let mut real = 0;
@@ -384,6 +395,7 @@ pub fn new_shared(buffer_ms: u32) -> Arc<Shared> {
         underruns: AtomicU64::new(0),
         packets: AtomicU64::new(0),
         jitter_us: AtomicU32::new(0),
+        buffered_us: AtomicU32::new(0),
     })
 }
 

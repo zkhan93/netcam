@@ -280,12 +280,13 @@ fn audio_probe(from: Option<String>, port: u16, latency_ms: u32, seconds: u64) -
     }
     let rms_db = 10.0 * (level / nsamp.max(1) as f64).max(1e-12).log10();
     eprintln!(
-        "audio-probe: {:.1} s of received audio, level {rms_db:.1} dBFS, packets {}, lost {}, underruns {}, link jitter now {:.1} ms",
+        "audio-probe: {:.1} s of received audio, level {rms_db:.1} dBFS, packets {}, lost {}, underruns {}, link jitter now {:.1} ms, buffered {:.1} ms",
         real_total as f64 / 48000.0,
         shared.packets.load(Ordering::Relaxed),
         shared.lost_packets.load(Ordering::Relaxed),
         shared.underruns.load(Ordering::Relaxed),
-        shared.jitter_us.load(Ordering::Relaxed) as f64 / 1000.0
+        shared.jitter_us.load(Ordering::Relaxed) as f64 / 1000.0,
+        shared.buffered_us.load(Ordering::Relaxed) as f64 / 1000.0
     );
     if !ages.is_empty() {
         ages.sort_by(|a, b| a.total_cmp(b));
