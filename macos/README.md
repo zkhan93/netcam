@@ -29,10 +29,14 @@ still need a first build on a Mac. Expect a few small fixes.
 ## Build and install (first time)
 
 1. Clone this repo onto the Mac.
-2. In `macos/project.yml`, set:
-   - `DEVELOPMENT_TEAM`: your Team ID (developer.apple.com → Account →
-     Membership details).
-   - `NETCAM_BUNDLE_PREFIX`: a reverse-DNS name you own, e.g. `com.zeeshan`.
+2. Create `macos/Local.xcconfig` (git ignores it, so your team stays out of the
+   public repo):
+   ```
+   DEVELOPMENT_TEAM = JZ9GK56X46
+   NETCAM_BUNDLE_PREFIX = com.nexuscraftlabs
+   ```
+   `DEVELOPMENT_TEAM` is your Team ID (developer.apple.com → Account →
+   Membership details). `NETCAM_BUNDLE_PREFIX` is a reverse-DNS name you own.
 3. Generate the Xcode project and build:
    ```bash
    cd macos && xcodegen && open Netcam.xcodeproj

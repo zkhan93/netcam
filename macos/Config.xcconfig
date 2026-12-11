@@ -1,0 +1,11 @@
+// Shared build settings for netcam.app and its Camera Extension.
+// Your Apple team and bundle-ID prefix go in macos/Local.xcconfig, which git
+// ignores, so they stay out of this public repo:
+//
+//   DEVELOPMENT_TEAM = AB12CD34EF        // developer.apple.com > Membership
+//   NETCAM_BUNDLE_PREFIX = com.example   // a reverse-DNS name you own
+//
+// Unsigned builds (CI) work without it.
+DEVELOPMENT_TEAM =
+NETCAM_BUNDLE_PREFIX = com.example
+#include? "Local.xcconfig"

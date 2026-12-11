@@ -1,1 +1,5 @@
 target/
+# per-machine Mac signing settings and Xcode output
+macos/Local.xcconfig
+macos/Netcam.xcodeproj/
+macos/build/

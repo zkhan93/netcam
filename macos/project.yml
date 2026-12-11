@@ -1,14 +1,16 @@
 # XcodeGen spec: `brew install xcodegen && xcodegen` in this folder makes Netcam.xcodeproj.
-# Before building, set DEVELOPMENT_TEAM (your Apple Team ID) and NETCAM_BUNDLE_PREFIX below.
+# Signing: put DEVELOPMENT_TEAM and NETCAM_BUNDLE_PREFIX in macos/Local.xcconfig
+# (git-ignored; see Config.xcconfig).
 name: Netcam
 options:
   deploymentTarget:
     macOS: "13.0"
   createIntermediateGroups: true
+configFiles:
+  Debug: Config.xcconfig
+  Release: Config.xcconfig
 settings:
   base:
-    DEVELOPMENT_TEAM: "" # e.g. AB12CD34EF (developer.apple.com > Membership)
-    NETCAM_BUNDLE_PREFIX: com.example # reverse-DNS you own, e.g. com.zeeshan
     CODE_SIGN_STYLE: Automatic
     MARKETING_VERSION: "0.1.0"
     CURRENT_PROJECT_VERSION: "1"
