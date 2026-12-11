@@ -154,6 +154,7 @@ fn main() -> Result<()> {
         }
         #[cfg(target_os = "linux")]
         Some("hw-test") => hw_test(size, fps, seconds),
+        Some("decode-bench") => decode_bench(size, seconds),
         Some("audio-probe") => audio_probe(from, port.unwrap_or(control::DEFAULT_AUDIO_PORT), latency_ms, seconds),
         #[cfg(target_os = "linux")]
         Some("mic") => netcam::mic::run(&netcam::mic::Config {
@@ -279,6 +280,43 @@ fn hw_test(size: frame::Size, fps: u32, seconds: u64) -> Result<()> {
         bytes as f64 * 8.0 / secs / 1e6,
         lat.get(lat.len() / 2).copied().unwrap_or(0.0),
         lat.get(lat.len() * 95 / 100).copied().unwrap_or(0.0),
+    );
+    Ok(())
+}
+
+/// CPU-only: how fast this machine decodes camera-sized JPEGs to RGB (for the
+/// software-decode + hardware-encode path on the Pi). Uses a real frame from
+/// a file if NETCAM_BENCH_JPEG is set, else the test pattern.
+fn decode_bench(size: frame::Size, seconds: u64) -> Result<()> {
+    use capture::FrameSource;
+    let jpeg = match std::env::var("NETCAM_BENCH_JPEG") {
+        Ok(p) => std::fs::read(p)?,
+        Err(_) => {
+            let mut j = Vec::new();
+            capture::TestPattern::new(size, 30).next_frame(&mut j)?;
+            j
+        }
+    };
+    let mut rgb = Vec::new();
+    let (mut n, start) = (0u64, std::time::Instant::now());
+    let mut times = Vec::new();
+    while start.elapsed() < Duration::from_secs(seconds) {
+        let t = std::time::Instant::now();
+        let opts = zune_core::options::DecoderOptions::default().jpeg_set_out_colorspace(zune_core::colorspace::ColorSpace::RGB);
+        let mut d = zune_jpeg::JpegDecoder::new_with_options(zune_core::bytestream::ZCursor::new(&jpeg), opts);
+        d.decode_headers().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        rgb.resize(d.output_buffer_size().unwrap_or(0), 0);
+        d.decode_into(&mut rgb).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        times.push(t.elapsed().as_secs_f64() * 1e3);
+        n += 1;
+    }
+    times.sort_by(|a, b| a.total_cmp(b));
+    eprintln!(
+        "decode-bench: {} KB JPEG, {n} decodes, median {:.1} ms, p95 {:.1} ms ({:.0} fps on one core)",
+        jpeg.len() / 1024,
+        times[times.len() / 2],
+        times[times.len() * 95 / 100],
+        1000.0 / times[times.len() / 2]
     );
     Ok(())
 }

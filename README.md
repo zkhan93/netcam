@@ -581,6 +581,32 @@ v4l2rtspserver). RTSP would let LemurCam work on the Mac unchanged, and
 `netcam-recv` would switch to `rtspsrc`. RTSP can still carry MJPEG to Linux,
 but LemurCam needs H.264.
 
+## H.264 on the Pi: status (2026-12-11, in progress)
+
+Goal: 1080p at ~8 Mbit/s instead of 720p MJPEG at ~87 Mbit/s, which the
+Pi's Wi-Fi can't carry even once (36 ms of airtime per 33 ms frame, measured
+by the sender's new stats). Two hardware blocks on the Pi 4 are relevant:
+- **H.264 encoder** (`/dev/video11`, bcm2835-codec-encode): proven (it's
+  what rpicam-vid and ffmpeg's `h264_v4l2m2m` use). It takes YU12/NV12/RGB
+  in, and supports CBR, constrained baseline, forced keyframes, SPS/PPS
+  repeat, and no B-frames.
+- **MJPEG decoder** (`/dev/video10`, bcm2835-codec-decode): advertised, but
+  unproven here. Debian's ffmpeg has no `mjpeg_v4l2m2m`. Two attempts with
+  `netcam hw-test` stalled (the decoder never consumed its first JPEG). On
+  exit, STREAMOFF timed out in the VideoCore firmware ("Failed disabling i/p
+  port, ret -62", a kernel WARNING in `__vb2_queue_cancel`). The codec then
+  stays dead until the Pi reboots. Basar's camera (ISP path) kept working
+  each time.
+- From the driver source (rpi-6.1.y): before STREAMOFF, userspace must send
+  `V4L2_DEC_CMD_STOP` and drain CAPTURE until `V4L2_BUF_FLAG_LAST`, or a
+  decoder still holding buffers wedges the firmware. CAPTURE height is
+  aligned to 16 (1088 for 1080p). The component is created at REQBUFS.
+- Software MJPEG decode instead: 43 ms per 1080p frame on one Pi core for a
+  small test JPEG (`netcam decode-bench`). Real C920 frames are bigger, so
+  1080p30 would need 2-3 cores. 720p is feasible.
+- Note: `basar-daemon` on pi-bot is **disabled** at boot, so after a Pi
+  reboot someone has to start it by hand.
+
 ## Left to do
 
 0. **Pi:** re-run `packaging/pi/deploy.sh pi-bot`. The unit installed before
