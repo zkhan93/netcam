@@ -1,0 +1,85 @@
+# Build and test netcam on Linux (plus the Pi binary) and macOS.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: aarch64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test
+
+      # Shows clippy warnings without failing the job (a few style warnings exist today).
+      - name: Clippy
+        run: cargo clippy --release
+
+      - name: Build (x86_64 Linux)
+        run: cargo build --release
+
+      # Same as packaging/pi/deploy.sh: static musl binary linked with rust-lld,
+      # no cross C toolchain.
+      - name: Build (Raspberry Pi, aarch64 musl)
+        env:
+          RUSTFLAGS: -C linker=rust-lld -C link-self-contained=yes
+        run: cargo build --release --target aarch64-unknown-linux-musl
+
+      # Links tests/c/ffi_test.c against libnetcam.a and runs it with a test sender.
+      - name: C API test
+        run: tests/c/run.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: netcam-x86_64-linux
+          path: target/release/netcam
+      - uses: actions/upload-artifact@v4
+        with:
+          name: netcam-aarch64-linux-musl
+          path: target/aarch64-unknown-linux-musl/release/netcam
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test
+
+      # Universal (arm64 + x86_64) libnetcam.a for the Camera Extension.
+      - name: Build libnetcam.a
+        run: macos/build-rust.sh
+
+      - name: Generate Xcode project
+        run: |
+          brew install xcodegen
+          cd macos && xcodegen
+          xcodebuild -version
+          xcodebuild -list -project Netcam.xcodeproj
+
+      # Unsigned build of netcam.app and its embedded Camera Extension.
+      # Kept last: if only this step fails, the problem is in the Swift/Xcode side.
+      # Builds by target, since XcodeGen writes no shared scheme for this project.
+      - name: Build netcam.app (unsigned)
+        working-directory: macos
+        run: >
+          xcodebuild -project Netcam.xcodeproj -target Netcam
+          -configuration Debug
+          CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY=""
+          build
