@@ -134,3 +134,86 @@ pub unsafe extern "C" fn netcam_receiver_stop(r: *mut Receiver) {
 pub extern "C" fn netcam_version() -> *const c_char {
     concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr() as *const c_char
 }
+
+// ---- Network microphone (macOS Core Audio plug-in) ----
+
+/// A running network-microphone receiver (see `audio_rx.rs`).
+pub struct Audio {
+    shared: Arc<crate::audio_rx::Shared>,
+    reader: std::cell::UnsafeCell<crate::audio_rx::Reader>,
+    net: Option<JoinHandle<()>>,
+}
+
+/// # Safety
+/// `listen`/`from`: NULL or NUL-terminated strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn netcam_audio_start(
+    listen: *const c_char,
+    from: *const c_char,
+    out_rate: u32,
+    latency_ms: u32,
+) -> *mut Audio {
+    use crate::audio_rx;
+    let listen = unsafe { opt_str(listen) }.unwrap_or_else(|| format!("0.0.0.0:{}", crate::control::DEFAULT_AUDIO_PORT));
+    let Ok(listen) = listen.parse() else { return std::ptr::null_mut() };
+    if out_rate == 0 || latency_ms == 0 {
+        return std::ptr::null_mut();
+    }
+    let shared = audio_rx::new_shared(1000);
+    let cfg = audio_rx::Config { listen, from: unsafe { opt_str(from) }, linger: Duration::from_secs(10) };
+    let net = match audio_rx::spawn_network(cfg, shared.clone()) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("netcam: audio: {e:#}");
+            return std::ptr::null_mut();
+        }
+    };
+    let reader = audio_rx::Reader::new(shared.clone(), out_rate, latency_ms);
+    Box::into_raw(Box::new(Audio { shared, reader: std::cell::UnsafeCell::new(reader), net: Some(net) }))
+}
+
+/// # Safety
+/// `a` from `netcam_audio_start`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn netcam_audio_set_active(a: *mut Audio, active: i32) {
+    if let Some(a) = unsafe { a.as_ref() } {
+        a.shared.active.store(active != 0, Ordering::Relaxed);
+    }
+}
+
+/// # Safety
+/// `a` from `netcam_audio_start`; `out` has room for `frames * 2` floats.
+/// Call from one thread only (the audio IO thread). Real-time safe.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn netcam_audio_read(a: *mut Audio, out: *mut f32, frames: u32) -> u32 {
+    let (Some(a), false) = (unsafe { a.as_ref() }, out.is_null()) else { return 0 };
+    let out = unsafe { std::slice::from_raw_parts_mut(out, frames as usize * crate::audio_rx::OUT_CHANNELS) };
+    unsafe { &mut *a.reader.get() }.read(out) as u32
+}
+
+/// Counters since start: packets received, packets lost, buffer underruns.
+/// # Safety
+/// `a` from `netcam_audio_start`; out pointers may be NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn netcam_audio_stats(a: *mut Audio, packets: *mut u64, lost: *mut u64, underruns: *mut u64) {
+    let Some(a) = (unsafe { a.as_ref() }) else { return };
+    for (p, v) in [(packets, &a.shared.packets), (lost, &a.shared.lost_packets), (underruns, &a.shared.underruns)] {
+        if !p.is_null() {
+            unsafe { *p = v.load(Ordering::Relaxed) };
+        }
+    }
+}
+
+/// # Safety
+/// `a` NULL or from `netcam_audio_start`, not yet stopped.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn netcam_audio_stop(a: *mut Audio) {
+    if a.is_null() {
+        return;
+    }
+    let mut a = unsafe { Box::from_raw(a) };
+    a.shared.stop.store(true, Ordering::Relaxed);
+    if let Some(t) = a.net.take() {
+        let _ = t.join();
+    }
+}

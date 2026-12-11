@@ -38,6 +38,31 @@ netcam_receiver *netcam_receiver_start(const char *listen, const char *from,
  * returns. NULL is ignored. */
 void netcam_receiver_stop(netcam_receiver *r);
 
+/* ---- Network microphone (used by the macOS Core Audio plug-in) ----
+ * Receives the sender's microphone (RTP L16, see src/control.rs), and hands
+ * out stereo float32 frames at `out_rate`, resampled with clock-drift
+ * correction around a `latency_ms` jitter buffer. */
+typedef struct netcam_audio netcam_audio;
+
+/* listen: e.g. "0.0.0.0:5002" (NULL = that); from: sender host (NULL =
+ * broadcast). Returns NULL on error (e.g. the port is in use). */
+netcam_audio *netcam_audio_start(const char *listen, const char *from,
+                                 uint32_t out_rate, uint32_t latency_ms);
+
+/* Subscribe to the sender while active != 0 (and 10 s after). */
+void netcam_audio_set_active(netcam_audio *a, int active);
+
+/* Fill `out` with `frames` interleaved stereo float32 frames. Real-time
+ * safe (no locks, no allocation); call from one thread only. Returns how many
+ * frames carried received audio; the rest is silence. */
+uint32_t netcam_audio_read(netcam_audio *a, float *out, uint32_t frames);
+
+/* Counters since start; any pointer may be NULL. */
+void netcam_audio_stats(netcam_audio *a, uint64_t *packets, uint64_t *lost,
+                        uint64_t *underruns);
+
+void netcam_audio_stop(netcam_audio *a);
+
 /* Library version, e.g. "0.1.0" (static string). */
 const char *netcam_version(void);
 

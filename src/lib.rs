@@ -5,6 +5,7 @@
 //! macOS Camera Extension.
 
 pub mod audio;
+pub mod audio_rx;
 pub mod camera;
 pub mod capture;
 pub mod control;

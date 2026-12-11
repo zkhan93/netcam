@@ -81,6 +81,7 @@ fn main() -> Result<()> {
     let mut port: Option<u16> = None;
     let mut latency_ms = 10u32;
     let mut name = "netcam mic".to_string();
+    let mut seconds = 20u64;
 
     while let Some(arg) = p.next()? {
         match arg {
@@ -109,6 +110,7 @@ fn main() -> Result<()> {
             Long("port") => port = Some(p.value()?.parse()?),
             Long("latency-ms") => latency_ms = p.value()?.parse()?,
             Long("name") => name = p.value()?.string()?,
+            Long("seconds") => seconds = p.value()?.parse()?,
             Long("control-port") => control_port = p.value()?.parse()?,
             Short('v') | Long("verbose") => verbose = true,
             Value(v) if cmd.is_none() => cmd = Some(v.string()?),
@@ -149,6 +151,7 @@ fn main() -> Result<()> {
             }
             send::run(&send::Config { to, control_port, mtu, verbose }, video, audio)
         }
+        Some("audio-probe") => audio_probe(from, port.unwrap_or(control::DEFAULT_AUDIO_PORT), latency_ms, seconds),
         #[cfg(target_os = "linux")]
         Some("mic") => netcam::mic::run(&netcam::mic::Config {
             from,
@@ -232,6 +235,69 @@ fn audio_factory(
             }
         }
     }
+}
+
+/// Reads the network microphone the way the macOS Core Audio plug-in does
+/// (48 kHz stereo, 2 ms blocks on a wall-clock schedule) and reports the
+/// latency of the sender's test clicks (`netcam send --mic test`), which
+/// fire at every 100 ms of the sender's wall clock.
+fn audio_probe(from: Option<String>, port: u16, latency_ms: u32, seconds: u64) -> Result<()> {
+    use netcam::audio_rx;
+    use std::sync::atomic::Ordering;
+    let shared = audio_rx::new_shared(1000);
+    shared.active.store(true, Ordering::Relaxed);
+    let cfg = audio_rx::Config {
+        listen: std::net::SocketAddr::from(([0, 0, 0, 0], port)),
+        from,
+        linger: Duration::from_secs(1),
+    };
+    let _net = audio_rx::spawn_network(cfg, shared.clone())?;
+    let mut reader = audio_rx::Reader::new(shared.clone(), 48000, latency_ms);
+    let mut out = vec![0f32; 96 * 2];
+    let start = std::time::Instant::now();
+    let mut next = start;
+    let (mut ages, mut prev, mut real_total) = (Vec::new(), 0f32, 0u64);
+    let mut level = 0f64;
+    let mut nsamp = 0u64;
+    while start.elapsed() < Duration::from_secs(seconds) {
+        next += Duration::from_millis(2);
+        if let Some(d) = next.checked_duration_since(std::time::Instant::now()) {
+            std::thread::sleep(d);
+        }
+        let now_ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+        real_total += reader.read(&mut out) as u64;
+        for (j, fr) in out.chunks_exact(2).enumerate() {
+            let v = fr[0];
+            level += (v * v) as f64;
+            nsamp += 1;
+            if v > 0.45 && prev <= 0.45 && start.elapsed() > Duration::from_secs(3) {
+                let t = now_ns + j as u128 * 1_000_000_000 / 48000;
+                ages.push((t % 100_000_000) as f64 / 1e6);
+            }
+            prev = v;
+        }
+    }
+    let rms_db = 10.0 * (level / nsamp.max(1) as f64).max(1e-12).log10();
+    eprintln!(
+        "audio-probe: {:.1} s of received audio, level {rms_db:.1} dBFS, packets {}, lost {}, underruns {}",
+        real_total as f64 / 48000.0,
+        shared.packets.load(Ordering::Relaxed),
+        shared.lost_packets.load(Ordering::Relaxed),
+        shared.underruns.load(Ordering::Relaxed)
+    );
+    if !ages.is_empty() {
+        ages.sort_by(|a, b| a.total_cmp(b));
+        let q = |f: f64| ages[((ages.len() - 1) as f64 * f) as usize];
+        eprintln!(
+            "audio-probe: {} clicks, latency ms: min {:.1} median {:.1} p95 {:.1} max {:.1} (sender clock vs ours, mod 100 ms)",
+            ages.len(),
+            q(0.0),
+            q(0.5),
+            q(0.95),
+            q(1.0)
+        );
+    }
+    Ok(())
 }
 
 fn open_source(source: &str, size: frame::Size, fps: u32, steady_fps: bool) -> Result<Box<dyn capture::FrameSource>> {
