@@ -50,7 +50,7 @@ targets:
         SWIFT_OBJC_BRIDGING_HEADER: CameraExtension/Netcam-Bridging-Header.h
         HEADER_SEARCH_PATHS: $(SRCROOT)/../include
         LIBRARY_SEARCH_PATHS: $(SRCROOT)/../target/universal-apple-darwin/release
-        OTHER_LDFLAGS: -lnetcam
+        OTHER_LDFLAGS: -lnetcam -lc++
         SKIP_INSTALL: YES
   NetcamMic:
     # Core Audio plug-in: the input device "netcam mic". Installed into
@@ -70,6 +70,6 @@ targets:
         INFOPLIST_FILE: NetcamMic/Info.plist
         HEADER_SEARCH_PATHS: $(SRCROOT)/../include
         LIBRARY_SEARCH_PATHS: $(SRCROOT)/../target/universal-apple-darwin/release
-        OTHER_LDFLAGS: -lnetcam -framework CoreAudio -framework CoreFoundation
+        OTHER_LDFLAGS: -lnetcam -lc++ -framework CoreAudio -framework CoreFoundation
         GCC_C_LANGUAGE_STANDARD: c11
         SKIP_INSTALL: YES

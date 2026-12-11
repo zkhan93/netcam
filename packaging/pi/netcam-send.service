@@ -6,7 +6,9 @@ Wants=network-online.target
 [Service]
 # Idle (camera and mic closed, no traffic) until a receiver subscribes on UDP 5001.
 # The mic defaults to the camera's own (--mic auto).
-ExecStart=/usr/local/bin/netcam send --source auto --size 1280x720 --fps 30
+# H.264 from the hardware encoder (camera JPEGs decoded on the CPU, never the
+# hardware decoder, which wedges the firmware): ~5 Mbit/s instead of ~80.
+ExecStart=/usr/local/bin/netcam send --source auto --size 1280x720 --fps 30 --codec h264 --encoder hw --bitrate 6M --decode-threads 3
 Restart=always
 RestartSec=2
 DynamicUser=yes
