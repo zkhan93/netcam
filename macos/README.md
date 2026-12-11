@@ -13,7 +13,10 @@ the Pi answers, and the frames go to the app. With no sender, apps see the
 "NO SIGNAL" card. When the last app closes the camera, the Pi turns its camera
 off again.
 
-**Status:** written on Linux, **never compiled**. The Rust library and C API
+**Status (2026-12-10):** builds on the Mac (macOS 26.7, Xcode 26.6):
+unsigned with no changes, and signed with team provisioning up to code signing
+(which needs the keychain of a logged-in session). Not yet installed or run.
+Earlier status: written on Linux, never compiled. The Rust library and C API
 are built and tested on Linux (`tests/c/run.sh`), and `libnetcam.a` builds for
 both Mac architectures. The Swift, the Xcode project and the signing setup
 still need a first build on a Mac. Expect a few small fixes.
@@ -37,18 +40,19 @@ still need a first build on a Mac. Expect a few small fixes.
    ```
    `DEVELOPMENT_TEAM` is your Team ID (developer.apple.com → Account →
    Membership details). `NETCAM_BUNDLE_PREFIX` is a reverse-DNS name you own.
-3. Generate the Xcode project and build:
+3. In **Terminal on the Mac itself** (not over ssh, because signing needs
+   your unlocked login keychain), run:
    ```bash
-   cd macos && xcodegen && open Netcam.xcodeproj
+   macos/build-signed.sh
    ```
-   In Xcode, under Signing & Capabilities for **both** targets, check that the
-   team is selected. Xcode's automatic signing registers the bundle IDs and the
-   app group (`<TeamID>.<prefix>.netcam.camera`) for you. Then Product → Build.
-   The extension target first runs `build-rust.sh`, which makes a universal
-   `libnetcam.a`.
-4. Copy the built `netcam.app` into **/Applications**. macOS only installs
-   system extensions from apps in /Applications. (Product → Show Build Folder
-   in Finder → Products/Debug/netcam.app.)
+   It generates the Xcode project, builds the Rust core and the app signed with
+   your team, and lets Xcode create the App IDs and development profiles (and
+   register the Mac) on first run. It then copies `netcam.app` to
+   **/Applications**, because macOS only installs system extensions from there,
+   and opens it. If macOS asks whether codesign may use your key, choose
+   Always Allow. To work in Xcode instead: `cd macos && xcodegen && open
+   Netcam.xcodeproj`.
+4. (done by the script)
 5. Open it from /Applications and click **Install camera**. macOS asks you to
    allow it in System Settings → General → Login Items & Extensions → Camera
    Extensions (on macOS 13: Privacy & Security). Allow it.
