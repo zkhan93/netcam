@@ -152,6 +152,8 @@ fn main() -> Result<()> {
             }
             send::run(&send::Config { to, control_port, mtu, verbose }, video, audio)
         }
+        #[cfg(target_os = "linux")]
+        Some("hw-test") => hw_test(size, fps, seconds),
         Some("audio-probe") => audio_probe(from, port.unwrap_or(control::DEFAULT_AUDIO_PORT), latency_ms, seconds),
         #[cfg(target_os = "linux")]
         Some("mic") => netcam::mic::run(&netcam::mic::Config {
@@ -236,6 +238,49 @@ fn audio_factory(
             }
         }
     }
+}
+
+/// Encode the test pattern through the Pi's hardware MJPEG decoder + H.264
+/// encoder; report speed and bitrate, and save /tmp/netcam-hw-test.h264.
+#[cfg(target_os = "linux")]
+fn hw_test(size: frame::Size, fps: u32, seconds: u64) -> Result<()> {
+    use capture::FrameSource;
+    use std::io::Write;
+    let mut src = capture::TestPattern::new(size, fps);
+    let mut hw = netcam::m2m::HwH264::new(size.width, size.height, fps, 8_000_000)?;
+    eprintln!("hw-test: pipeline up, {}x{} (decoder layout)", hw.width, hw.height);
+    let mut file = std::fs::File::create("/tmp/netcam-hw-test.h264")?;
+    let (mut frames_in, mut frames_out, mut keys, mut bytes) = (0u64, 0u64, 0u64, 0u64);
+    let mut lat = Vec::new();
+    let mut jpeg = Vec::new();
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(seconds) {
+        src.next_frame(&mut jpeg)?;
+        let t0 = std::time::Instant::now();
+        let out = hw.encode(&jpeg)?;
+        frames_in += 1;
+        for f in out {
+            lat.push(t0.elapsed().as_secs_f64() * 1e3);
+            frames_out += 1;
+            keys += f.keyframe as u64;
+            bytes += f.data.len() as u64;
+            file.write_all(&f.data)?;
+        }
+        if frames_in == fps as u64 {
+            hw.force_keyframe();
+        }
+    }
+    lat.sort_by(|a, b| a.total_cmp(b));
+    let secs = start.elapsed().as_secs_f64();
+    eprintln!(
+        "hw-test: {frames_in} in, {frames_out} out, {keys} keyframes, {:.1} fps, {:.2} Mbit/s, \
+         decode+encode latency median {:.1} ms, p95 {:.1} ms",
+        frames_out as f64 / secs,
+        bytes as f64 * 8.0 / secs / 1e6,
+        lat.get(lat.len() / 2).copied().unwrap_or(0.0),
+        lat.get(lat.len() * 95 / 100).copied().unwrap_or(0.0),
+    );
+    Ok(())
 }
 
 /// Reads the network microphone the way the macOS Core Audio plug-in does

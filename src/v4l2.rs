@@ -7,6 +7,10 @@ use std::os::fd::RawFd;
 
 pub const BUF_TYPE_VIDEO_CAPTURE: u32 = 1;
 pub const BUF_TYPE_VIDEO_OUTPUT: u32 = 2;
+pub const BUF_TYPE_VIDEO_CAPTURE_MPLANE: u32 = 9;
+pub const BUF_TYPE_VIDEO_OUTPUT_MPLANE: u32 = 10;
+pub const BUF_FLAG_KEYFRAME: u32 = 0x0000_0008;
+pub const EVENT_SOURCE_CHANGE: u32 = 5;
 pub const CAP_VIDEO_CAPTURE: u32 = 0x0000_0001;
 pub const CAP_VIDEO_OUTPUT: u32 = 0x0000_0002;
 pub const CAP_STREAMING: u32 = 0x0400_0000;
@@ -23,6 +27,8 @@ pub const fn fourcc(s: &[u8; 4]) -> u32 {
 pub const PIX_FMT_YUYV: u32 = fourcc(b"YUYV");
 pub const PIX_FMT_MJPEG: u32 = fourcc(b"MJPG");
 pub const PIX_FMT_JPEG: u32 = fourcc(b"JPEG");
+pub const PIX_FMT_YUV420: u32 = fourcc(b"YU12");
+pub const PIX_FMT_H264: u32 = fourcc(b"H264");
 
 pub fn fourcc_str(f: u32) -> String {
     f.to_le_bytes().iter().map(|&b| b as char).collect()
@@ -64,8 +70,34 @@ pub struct PixFormat {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PlanePixFormat {
+    pub sizeimage: u32,
+    pub bytesperline: u32,
+    pub reserved: [u16; 6],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PixFormatMplane {
+    pub width: u32,
+    pub height: u32,
+    pub pixelformat: u32,
+    pub field: u32,
+    pub colorspace: u32,
+    pub plane_fmt: [PlanePixFormat; 8],
+    pub num_planes: u8,
+    pub flags: u8,
+    pub ycbcr_enc: u8,
+    pub quantization: u8,
+    pub xfer_func: u8,
+    pub reserved: [u8; 7],
+}
+
+#[repr(C)]
 pub union FormatUnion {
     pub pix: PixFormat,
+    pub pix_mp: PixFormatMplane,
     pub raw: [u8; 200],
     _align: [usize; 0], // the kernel union contains pointers
 }
@@ -106,6 +138,15 @@ pub struct Control {
     pub id: u32,
     pub value: i32,
 }
+
+// H.264 encoder controls (V4L2 codec class).
+pub const CID_MPEG_VIDEO_BITRATE_MODE: u32 = 0x0099_09ce; // 0 VBR, 1 CBR
+pub const CID_MPEG_VIDEO_BITRATE: u32 = 0x0099_09cf;
+pub const CID_MPEG_VIDEO_REPEAT_SEQ_HEADER: u32 = 0x0099_09e2;
+pub const CID_MPEG_VIDEO_FORCE_KEY_FRAME: u32 = 0x0099_09e5;
+pub const CID_MPEG_VIDEO_H264_I_PERIOD: u32 = 0x0099_0a66;
+pub const CID_MPEG_VIDEO_H264_LEVEL: u32 = 0x0099_0a67; // menu: 11 = 4.0, 12 = 4.1
+pub const CID_MPEG_VIDEO_H264_PROFILE: u32 = 0x0099_0a6b; // menu: 1 = constrained baseline
 
 /// UVC "exposure, auto priority": lets the camera drop its frame rate in dim light.
 pub const CID_EXPOSURE_AUTO_PRIORITY: u32 = 0x009a_0903;
@@ -165,9 +206,28 @@ pub struct Timecode {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub union BufferM {
+    pub planes: *mut Plane,
     pub offset: u32,
     pub userptr: libc::c_ulong,
     pub fd: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union PlaneM {
+    pub mem_offset: u32,
+    pub userptr: libc::c_ulong,
+    pub fd: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Plane {
+    pub bytesused: u32,
+    pub length: u32,
+    pub m: PlaneM,
+    pub data_offset: u32,
+    pub reserved: [u32; 11],
 }
 
 #[repr(C)]
@@ -195,6 +255,7 @@ const R: u32 = 2;
 const W: u32 = 1;
 const RW: u32 = 3;
 pub const VIDIOC_QUERYCAP: libc::c_ulong = ioc(R, 0, size_of::<Capability>());
+pub const VIDIOC_G_FMT: libc::c_ulong = ioc(RW, 4, size_of::<Format>());
 pub const VIDIOC_S_FMT: libc::c_ulong = ioc(RW, 5, size_of::<Format>());
 pub const VIDIOC_REQBUFS: libc::c_ulong = ioc(RW, 8, size_of::<RequestBuffers>());
 pub const VIDIOC_QUERYBUF: libc::c_ulong = ioc(RW, 9, size_of::<Buffer>());
@@ -252,6 +313,8 @@ mod tests {
             assert_eq!(VIDIOC_S_FMT, 0xC0D0_5605_u32 as libc::c_ulong);
             assert_eq!(VIDIOC_DQBUF, 0xC058_5611_u32 as libc::c_ulong);
             assert_eq!(size_of::<Event>(), 136);
+            assert_eq!(size_of::<Plane>(), 64);
+            assert_eq!(size_of::<PixFormatMplane>(), 192);
             assert_eq!(VIDIOC_DQEVENT, 0x8088_5659_u32 as libc::c_ulong);
             assert_eq!(VIDIOC_SUBSCRIBE_EVENT, 0x4020_565A_u32 as libc::c_ulong);
         }
