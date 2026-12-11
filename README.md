@@ -581,31 +581,58 @@ v4l2rtspserver). RTSP would let LemurCam work on the Mac unchanged, and
 `netcam-recv` would switch to `rtspsrc`. RTSP can still carry MJPEG to Linux,
 but LemurCam needs H.264.
 
-## H.264 on the Pi: status (2026-12-11, in progress)
+## H.264 (2026-12-11)
 
-Goal: 1080p at ~8 Mbit/s instead of 720p MJPEG at ~87 Mbit/s, which the
-Pi's Wi-Fi can't carry even once (36 ms of airtime per 33 ms frame, measured
-by the sender's new stats). Two hardware blocks on the Pi 4 are relevant:
-- **H.264 encoder** (`/dev/video11`, bcm2835-codec-encode): proven (it's
-  what rpicam-vid and ffmpeg's `h264_v4l2m2m` use). It takes YU12/NV12/RGB
-  in, and supports CBR, constrained baseline, forced keyframes, SPS/PPS
-  repeat, and no B-frames.
-- **MJPEG decoder** (`/dev/video10`, bcm2835-codec-decode): advertised, but
-  unproven here. Debian's ffmpeg has no `mjpeg_v4l2m2m`. Two attempts with
-  `netcam hw-test` stalled (the decoder never consumed its first JPEG). On
-  exit, STREAMOFF timed out in the VideoCore firmware ("Failed disabling i/p
-  port, ret -62", a kernel WARNING in `__vb2_queue_cancel`). The codec then
-  stays dead until the Pi reboots. Basar's camera (ISP path) kept working
-  each time.
-- From the driver source (rpi-6.1.y): before STREAMOFF, userspace must send
-  `V4L2_DEC_CMD_STOP` and drain CAPTURE until `V4L2_BUF_FLAG_LAST`, or a
-  decoder still holding buffers wedges the firmware. CAPTURE height is
-  aligned to 16 (1088 for 1080p). The component is created at REQBUFS.
-- Software MJPEG decode instead: 43 ms per 1080p frame on one Pi core for a
-  small test JPEG (`netcam decode-bench`). Real C920 frames are bigger, so
-  1080p30 would need 2-3 cores. 720p is feasible.
-- Note: `basar-daemon` on pi-bot is **disabled** at boot, so after a Pi
-  reboot someone has to start it by hand.
+`netcam send --codec h264` re-encodes the camera's MJPEG to H.264 and sends it
+as RTP (RFC 6184, payload 97). `netcam recv` decodes either codec (OpenH264,
+feature `h264`, on by default) into the same YUYV path, so `/dev/video10`
+and the Mac extension (after a rebuild) need no other change.
+- **Encoders** (`--encoder`):
+  - `hw`: Pi 4. CPU JPEG decode on `--decode-threads` threads, then the
+    hardware H.264 encoder (`/dev/video11`).
+  - `soft`: OpenH264, for tests and non-Pi senders.
+  - `hw-decode`: all-hardware. Experimental; see below.
+- **Low latency:** constrained baseline, no B-frames, SPS/PPS with every
+  keyframe, a keyframe every 2 s, and a keyframe right away when a receiver
+  joins or reports loss (`NETCAM/1 KEYFRAME`). After a loss the receiver
+  drops frames until that keyframe arrives instead of showing smeared ones.
+- **Measuring:** netcam's own test pattern carries the README's pixel time
+  stamp, and `recv --measure` logs stamp-to-frame latency for any codec.
+
+Measured with the real C920, pi-bot → this laptop over home Wi-Fi, no other
+load on the link:
+
+| | MJPEG passthrough | H.264 720p (`--decode-threads 3`) | H.264 1080p (3 threads) |
+|---|---|---|---|
+| Bitrate per receiver | 74-88 Mbit/s | **4.4-4.7 Mbit/s** | **3.3 Mbit/s** |
+| Frame rate | 23-27 fps (Wi-Fi-bound) | 26 fps | 12 fps |
+| Capture to last packet sent (Pi) | ~37 ms | **27-29 ms** | ~75 ms |
+| Lost packets | few | 0 | 0 |
+| Pi CPU (netcam) | ~0.1 core | ~2 cores | ~1.9 cores |
+| Receiver decode (laptop) | 4-8 ms | 6-7 ms | 11-15 ms |
+
+Locally (OpenH264 software encoder, 1080p test pattern), stamp to decoded
+frame was 41 ms median, p95 44 ms, almost all of it the software encode.
+
+What limits it, and what was learnt on the way:
+- **The CPU JPEG decode is the limit.** Real C920 frames take 46 ms (720p)
+  and 91 ms (1080p) to decode on one Pi 4 core, NEON included
+  (`netcam decode-bench`). 1080p30 would need about 3 cores, which isn't
+  available with Basar on the same Pi.
+- **The hardware encoder is fast**: 36 fps at 1080p (`netcam hw-test`, the
+  same as ffmpeg's `h264_v4l2m2m`). But **CBR mode makes it ~5x slower**
+  (6.9 fps), or it fails to start. netcam uses VBR at the target bitrate.
+- **The hardware MJPEG decoder** (`/dev/video10`, `--encoder hw-decode`)
+  never consumed a frame in two tries. Each time, stopping it wedged the
+  VideoCore codec firmware until a reboot ("Failed disabling i/p port",
+  kernel WARNING in `__vb2_queue_cancel`), while Basar's ISP camera kept
+  running. Per the driver source, a decoder must get `V4L2_DEC_CMD_STOP` and a
+  drain before STREAMOFF. A plausible cause, not yet tested: the firmware's
+  MJPEG decode may not take 4:2:2 JPEGs, which is what the C920 sends.
+  Debian's ffmpeg doesn't offer `mjpeg_v4l2m2m` at all. Don't use it
+  without a plan for reboots.
+- `basar-daemon` on pi-bot is **disabled** at boot: after a Pi reboot it has
+  to be started by hand.
 
 ## Left to do
 

@@ -34,6 +34,7 @@ SEND OPTIONS:
                      'hw-decode' (all hardware; experimental), 'soft' (OpenH264),
                      'auto' (hw on a Pi 4, else soft)          [default: auto]
     --bitrate N      H.264 bitrate, e.g. 8M                    [default: 8M]
+    --decode-threads N  CPU threads decoding camera JPEGs (encoder hw) [default: 2]
     --source none    send no video (microphone only)
     --mic MIC        'auto' = the camera's own mic, an ALSA device such as
                      hw:CARD=C920,DEV=0, 'test' (clicks), or 'none' [default: auto]
@@ -94,6 +95,7 @@ fn main() -> Result<()> {
     let mut encoder = "auto".to_string();
     let mut bitrate = 8_000_000u32;
     let mut measure = false;
+    let mut decode_threads = 2usize;
 
     while let Some(arg) = p.next()? {
         match arg {
@@ -127,6 +129,7 @@ fn main() -> Result<()> {
             Long("encoder") => encoder = p.value()?.string()?,
             Long("bitrate") => bitrate = parse_bitrate(&p.value()?.string()?)?,
             Long("measure") => measure = true,
+            Long("decode-threads") => decode_threads = p.value()?.parse()?,
             Long("control-port") => control_port = p.value()?.parse()?,
             Short('v') | Long("verbose") => verbose = true,
             Value(v) if cmd.is_none() => cmd = Some(v.string()?),
@@ -161,7 +164,7 @@ fn main() -> Result<()> {
             } else {
                 let src = source.clone();
                 let open: Box<send::SourceFactory> = Box::new(move || open_source(&src, size, fps, !slow_exposure));
-                Some((open, make_codec(&codec, &encoder, size, fps, bitrate)?))
+                Some((open, make_codec(&codec, &encoder, size, fps, bitrate, decode_threads)?))
             };
             let audio = audio_factory(&mic, &source, mic_rate, mic_channels)?;
             if video.is_none() && audio.is_none() {
@@ -199,7 +202,7 @@ fn parse_bitrate(s: &str) -> Result<u32> {
 }
 
 /// `--codec` / `--encoder`: how `netcam send` puts video on the wire.
-fn make_codec(codec: &str, encoder: &str, size: frame::Size, fps: u32, bitrate: u32) -> Result<send::Codec> {
+fn make_codec(codec: &str, encoder: &str, size: frame::Size, fps: u32, bitrate: u32, decode_threads: usize) -> Result<send::Codec> {
     match codec {
         "mjpeg" | "jpeg" => Ok(send::Codec::Mjpeg),
         "h264" => {
@@ -212,7 +215,7 @@ fn make_codec(codec: &str, encoder: &str, size: frame::Size, fps: u32, bitrate: 
             let make: Box<send::EncoderFactory> = match enc {
                 #[cfg(target_os = "linux")]
                 "hw" => Box::new(move || {
-                    Ok(Box::new(netcam::m2m::HwH264::new_sw_decode(w, h, fps, bitrate)?) as Box<dyn netcam::encode::VideoEncoder>)
+                    Ok(Box::new(netcam::m2m::HwH264::new_sw_decode(w, h, fps, bitrate, decode_threads)?) as Box<dyn netcam::encode::VideoEncoder>)
                 }),
                 #[cfg(target_os = "linux")]
                 "hw-decode" => Box::new(move || {
@@ -308,46 +311,18 @@ fn audio_factory(
     }
 }
 
-/// Encode the test pattern through the Pi's hardware MJPEG decoder + H.264
-/// encoder; report speed and bitrate, and save /tmp/netcam-hw-test.h264.
+/// Pi hardware H.264 encoder throughput, encoder only (never touches the
+/// hardware MJPEG decoder): the same frame fed as fast as the encoder takes
+/// it, as RGB and as YUV 4:2:0.
 #[cfg(target_os = "linux")]
-fn hw_test(size: frame::Size, fps: u32, seconds: u64) -> Result<()> {
-    use capture::FrameSource;
-    use std::io::Write;
-    let mut src = capture::TestPattern::new(size, fps);
-    let mut hw = netcam::m2m::HwH264::new(size.width, size.height, fps, 8_000_000)?;
-    eprintln!("hw-test: pipeline up, {}x{} (decoder layout)", hw.width, hw.height);
-    let mut file = std::fs::File::create("/tmp/netcam-hw-test.h264")?;
-    let (mut frames_in, mut frames_out, mut keys, mut bytes) = (0u64, 0u64, 0u64, 0u64);
-    let mut lat = Vec::new();
-    let mut jpeg = Vec::new();
-    let start = std::time::Instant::now();
-    while start.elapsed() < Duration::from_secs(seconds) {
-        src.next_frame(&mut jpeg)?;
-        let t0 = std::time::Instant::now();
-        let out = hw.encode(&jpeg)?;
-        frames_in += 1;
-        for f in out {
-            lat.push(t0.elapsed().as_secs_f64() * 1e3);
-            frames_out += 1;
-            keys += f.keyframe as u64;
-            bytes += f.data.len() as u64;
-            file.write_all(&f.data)?;
-        }
-        if frames_in == fps as u64 {
-            hw.force_keyframe();
-        }
+fn hw_test(size: frame::Size, _fps: u32, seconds: u64) -> Result<()> {
+    let (w, h) = (size.width, size.height);
+    let rgb = vec![128u8; (w * h * 3) as usize];
+    let yuv = vec![128u8; (w * h * 3 / 2) as usize];
+    for (name, fourcc, data) in [("RGB3", netcam::v4l2::fourcc(b"RGB3"), &rgb), ("YU12", netcam::v4l2::PIX_FMT_YUV420, &yuv)] {
+        let (fps, mbps) = netcam::m2m::HwH264::bench_encoder(w, h, fourcc, data, seconds)?;
+        eprintln!("hw-test: {w}x{h} {name} input: {fps:.1} fps, {mbps:.2} Mbit/s");
     }
-    lat.sort_by(|a, b| a.total_cmp(b));
-    let secs = start.elapsed().as_secs_f64();
-    eprintln!(
-        "hw-test: {frames_in} in, {frames_out} out, {keys} keyframes, {:.1} fps, {:.2} Mbit/s, \
-         decode+encode latency median {:.1} ms, p95 {:.1} ms",
-        frames_out as f64 / secs,
-        bytes as f64 * 8.0 / secs / 1e6,
-        lat.get(lat.len() / 2).copied().unwrap_or(0.0),
-        lat.get(lat.len() * 95 / 100).copied().unwrap_or(0.0),
-    );
     Ok(())
 }
 

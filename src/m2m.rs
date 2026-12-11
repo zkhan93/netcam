@@ -312,21 +312,106 @@ pub struct HwH264 {
     pub width: u32,
     pub height: u32,
     bitrate: u32,
-    rgb: Vec<u8>,
+    pool: Option<DecodePool>,
+}
+
+/// Software JPEG decode on several cores: frames are decoded in parallel and
+/// handed to the encoder in order. One frame takes as long as ever to decode
+/// (latency), but N threads decode N frames at once (throughput).
+struct DecodePool {
+    jobs: Option<std::sync::mpsc::Sender<(u64, Vec<u8>)>>,
+    done: std::sync::mpsc::Receiver<(u64, Result<Vec<u8>>)>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+    next_in: u64,
+    next_out: u64,
+    ready: std::collections::BTreeMap<u64, Result<Vec<u8>>>,
+    threads: usize,
+}
+
+impl DecodePool {
+    fn new(threads: usize, width: u32, height: u32) -> Self {
+        let (jtx, jrx) = std::sync::mpsc::channel::<(u64, Vec<u8>)>();
+        let (dtx, drx) = std::sync::mpsc::channel();
+        let jrx = std::sync::Arc::new(std::sync::Mutex::new(jrx));
+        let workers = (0..threads)
+            .map(|i| {
+                let (jrx, dtx) = (jrx.clone(), dtx.clone());
+                std::thread::Builder::new()
+                    .name(format!("jpeg-decode-{i}"))
+                    .spawn(move || {
+                        let mut rgb = Vec::new();
+                        loop {
+                            let Ok((seq, jpeg)) = jrx.lock().unwrap().recv() else { return };
+                            let r = crate::encode::jpeg_to_rgb(&jpeg, &mut rgb).and_then(|(w, h)| {
+                                if (w as u32, h as u32) != (width, height) {
+                                    bail!("camera sent {w}x{h}, encoder set up for {width}x{height}");
+                                }
+                                Ok(rgb.clone())
+                            });
+                            if dtx.send((seq, r)).is_err() {
+                                return;
+                            }
+                        }
+                    })
+                    .expect("spawning decode thread")
+            })
+            .collect();
+        Self { jobs: Some(jtx), done: drx, workers, next_in: 0, next_out: 0, ready: Default::default(), threads }
+    }
+
+    /// Submit a frame; returns decoded frames that are ready, in order. Blocks
+    /// only while all threads are busy, so the camera's newest-frame logic
+    /// (not this queue) decides which frames get skipped.
+    fn push(&mut self, jpeg: &[u8]) -> Vec<Result<Vec<u8>>> {
+        while self.next_in - self.next_out >= self.threads as u64 {
+            match self.done.recv() {
+                Ok((seq, r)) => {
+                    self.ready.insert(seq, r);
+                }
+                Err(_) => break,
+            }
+            if self.ready.contains_key(&self.next_out) {
+                break;
+            }
+        }
+        if let Some(j) = &self.jobs {
+            let _ = j.send((self.next_in, jpeg.to_vec()));
+            self.next_in += 1;
+        }
+        while let Ok((seq, r)) = self.done.try_recv() {
+            self.ready.insert(seq, r);
+        }
+        let mut out = Vec::new();
+        while let Some(r) = self.ready.remove(&self.next_out) {
+            out.push(r);
+            self.next_out += 1;
+        }
+        out
+    }
+}
+
+impl Drop for DecodePool {
+    fn drop(&mut self) {
+        self.jobs.take();
+        for w in self.workers.drain(..) {
+            let _ = w.join();
+        }
+    }
 }
 
 impl HwH264 {
     /// Software JPEG decode (CPU) + hardware H.264 encode: the encoder is the
     /// proven block (rpicam-vid uses it); the hardware MJPEG decoder isn't
     /// used at all, so it can't wedge the firmware.
-    pub fn new_sw_decode(width: u32, height: u32, fps: u32, bitrate: u32) -> Result<Self> {
+    pub fn new_sw_decode(width: u32, height: u32, fps: u32, bitrate: u32, threads: usize) -> Result<Self> {
         let mut enc = M2m::open("/dev/video11", "hardware H.264 encoder")?;
         let rgb3 = v4l2::fourcc(b"RGB3");
         enc.set_fmt(v4l2::BUF_TYPE_VIDEO_OUTPUT_MPLANE, width, height, rgb3, width * height * 3, width * 3)?;
         enc.set_fmt(v4l2::BUF_TYPE_VIDEO_CAPTURE_MPLANE, width, height, v4l2::PIX_FMT_H264, 2 << 20, 0)?;
         Self::configure_encoder(&enc, fps, bitrate)?;
-        enc.setup_buffers(2, 4)?;
-        Ok(Self { dec: None, enc, yuv_len: 0, width, height, bitrate, rgb: Vec::new() })
+        enc.setup_buffers(4, 4)?;
+        let pool = Some(DecodePool::new(threads.max(1), width, height));
+        Ok(Self { dec: None, enc, yuv_len: 0, width, height, bitrate, pool })
     }
 
     fn configure_encoder(enc: &M2m, fps: u32, bitrate: u32) -> Result<()> {
@@ -337,7 +422,9 @@ impl HwH264 {
         let _ = v4l2::ioctl(enc.fd(), v4l2::VIDIOC_S_PARM, &mut parm);
         enc.set_ctrl(v4l2::CID_MPEG_VIDEO_H264_PROFILE, 1)?; // constrained baseline
         enc.set_ctrl(v4l2::CID_MPEG_VIDEO_H264_LEVEL, 12)?; // 4.1: 1080p30
-        enc.set_ctrl(v4l2::CID_MPEG_VIDEO_BITRATE_MODE, 1)?; // CBR: steady Wi-Fi airtime
+        // Variable bitrate around the target. CBR on this encoder makes it
+        // ~5x slower (6.9 vs 36 fps at 1080p, measured) or fails to start.
+        enc.set_ctrl(v4l2::CID_MPEG_VIDEO_BITRATE_MODE, 0)?;
         enc.set_ctrl(v4l2::CID_MPEG_VIDEO_BITRATE, bitrate as i32)?;
         enc.set_ctrl(v4l2::CID_MPEG_VIDEO_REPEAT_SEQ_HEADER, 1)?; // SPS/PPS with each keyframe
         enc.set_ctrl(v4l2::CID_MPEG_VIDEO_H264_I_PERIOD, (fps * 2) as i32)?; // a keyframe every 2 s
@@ -384,8 +471,38 @@ impl HwH264 {
             width: raw.width,
             height: raw.height,
             bitrate,
-            rgb: Vec::new(),
+            pool: None,
         })
+    }
+
+    /// Encoder-only benchmark: open the hardware encoder for raw frames of
+    /// `fourcc` (RGB3 or YU12), feed `frame` as fast as it accepts it, and
+    /// report frames per second.
+    pub fn bench_encoder(width: u32, height: u32, fourcc: u32, frame: &[u8], seconds: u64) -> Result<(f64, f64)> {
+        let mut enc = M2m::open("/dev/video11", "hardware H.264 encoder")?;
+        let bpl = if fourcc == v4l2::fourcc(b"RGB3") { width * 3 } else { width };
+        enc.set_fmt(v4l2::BUF_TYPE_VIDEO_OUTPUT_MPLANE, width, height, fourcc, frame.len() as u32, bpl)?;
+        enc.set_fmt(v4l2::BUF_TYPE_VIDEO_CAPTURE_MPLANE, width, height, v4l2::PIX_FMT_H264, 2 << 20, 0)?;
+        Self::configure_encoder(&enc, 30, 8_000_000)?;
+        enc.setup_buffers(4, 4)?;
+        let start = Instant::now();
+        let (mut out, mut bytes) = (0u64, 0u64);
+        while start.elapsed() < Duration::from_secs(seconds) {
+            enc.queue_out(frame, Duration::from_millis(500))?;
+            while let Some((i, n, _)) = enc.dq_cap(Duration::ZERO) {
+                out += 1;
+                bytes += n as u64;
+                enc.requeue_cap(i)?;
+            }
+        }
+        // drain what's still in flight
+        while let Some((i, n, _)) = enc.dq_cap(Duration::from_millis(200)) {
+            out += 1;
+            bytes += n as u64;
+            enc.requeue_cap(i)?;
+        }
+        let secs = start.elapsed().as_secs_f64();
+        Ok((out as f64 / secs, bytes as f64 * 8.0 / secs / 1e6))
     }
 
     /// Ask for the next frame to be a keyframe (a receiver joined or lost packets).
@@ -395,12 +512,10 @@ impl HwH264 {
 
     /// Feed one JPEG; returns whatever encoded frames are ready (usually one).
     pub fn encode(&mut self, jpeg: &[u8]) -> Result<Vec<EncodedFrame>> {
-        if self.dec.is_none() {
-            let (w, h) = crate::encode::jpeg_to_rgb(jpeg, &mut self.rgb)?;
-            if (w as u32, h as u32) != (self.width, self.height) {
-                bail!("camera sent {w}x{h}, encoder set up for {}x{}", self.width, self.height);
+        if let Some(pool) = self.pool.as_mut() {
+            for rgb in pool.push(jpeg) {
+                self.enc.queue_out(&rgb?, Duration::from_millis(100))?;
             }
-            self.enc.queue_out(&self.rgb, Duration::from_millis(100))?;
             return self.collect_encoded();
         }
         let dec = self.dec.as_mut().unwrap();
@@ -433,7 +548,10 @@ impl HwH264 {
 
     fn collect_encoded(&mut self) -> Result<Vec<EncodedFrame>> {
         let mut out = Vec::new();
-        let mut wait = Duration::from_millis(60);
+        // The encoder returns a frame a little after its input; take what's
+        // ready (briefly waiting) and collect the rest on the next call,
+        // instead of stalling the pipeline.
+        let mut wait = Duration::from_millis(5);
         while let Some((i, n, flags)) = self.enc.dq_cap(wait) {
             if n > 0 {
                 out.push(EncodedFrame {
@@ -460,7 +578,7 @@ impl crate::encode::VideoEncoder for HwH264 {
     }
     fn describe(&self) -> String {
         format!(
-            "Pi hardware H.264 ({} JPEG decode), {}x{}, {:.1} Mbit/s CBR",
+            "Pi hardware H.264 ({} JPEG decode), {}x{}, {:.1} Mbit/s VBR",
             if self.dec.is_some() { "hardware" } else { "software" },
             self.width,
             self.height,
