@@ -3,3 +3,5 @@ target/
 macos/Local.xcconfig
 macos/Netcam.xcodeproj/
 macos/build/
+# Claude Code local state (agent worktrees)
+.claude/
