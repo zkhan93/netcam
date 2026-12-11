@@ -11,9 +11,20 @@ cd "$(dirname "$0")"
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
 [ -f Local.xcconfig ] || { echo "create macos/Local.xcconfig first (see Config.xcconfig)" >&2; exit 1; }
 xcodegen -q
-xcodebuild -project Netcam.xcodeproj -scheme Netcam -configuration Debug \
+log=build/last-build.log
+mkdir -p build
+if ! xcodebuild -project Netcam.xcodeproj -scheme Netcam -configuration Debug \
   -derivedDataPath build -allowProvisioningUpdates -allowProvisioningDeviceRegistration \
-  build | grep -E "error|warning: .*sign|BUILD (SUCCEEDED|FAILED)" || true
+  build >"$log" 2>&1; then
+  grep -E "error|BUILD FAILED" "$log" | tail -20
+  if grep -q errSecInternalComponent "$log"; then
+    echo "Signing failed: the login keychain is locked (this happens over ssh)." >&2
+    echo "Run this in Terminal on the Mac itself, or first: security unlock-keychain" >&2
+  fi
+  echo "Build failed; nothing installed. Full log: macos/$log" >&2
+  exit 1
+fi
+echo "BUILD SUCCEEDED"
 app=build/Build/Products/Debug/netcam.app
 codesign --verify --deep --strict "$app"
 # macOS only activates system extensions from apps in /Applications.
