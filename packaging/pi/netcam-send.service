@@ -4,18 +4,22 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-# Idle (camera closed, no traffic) until a receiver subscribes on UDP 5001.
+# Idle (camera and mic closed, no traffic) until a receiver subscribes on UDP 5001.
+# The mic defaults to the camera's own (--mic auto).
 ExecStart=/usr/local/bin/netcam send --source auto --size 1280x720 --fps 30
 Restart=always
 RestartSec=2
 DynamicUser=yes
-SupplementaryGroups=video
+SupplementaryGroups=video audio
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 DevicePolicy=closed
 DeviceAllow=char-video4linux rw
+DeviceAllow=char-alsa rw
+# arecord wants a home directory for its config lookup
+Environment=HOME=/tmp
 
 [Install]
 WantedBy=multi-user.target

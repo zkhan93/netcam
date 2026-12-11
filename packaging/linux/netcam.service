@@ -9,6 +9,7 @@ Before=display-manager.service
 
 [Service]
 # NETCAM_RECV_ARGS (e.g. --from 192.168.1.104) comes from /etc/default/netcam.
+Environment=NETCAM_RECV_ARGS=
 EnvironmentFile=-/etc/default/netcam
 ExecStart=/usr/local/bin/netcam recv --listen 0.0.0.0:5000 --device /dev/video10 --size 1280x720 --fps 30 $NETCAM_RECV_ARGS
 Restart=always

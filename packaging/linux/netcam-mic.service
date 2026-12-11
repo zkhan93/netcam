@@ -7,6 +7,7 @@ Wants=pipewire.service
 [Service]
 # Extra options (e.g. --latency-ms 10, --from 192.168.1.104) in ~/.config/netcam/mic.env:
 #   NETCAM_MIC_ARGS="--latency-ms 10"
+Environment=NETCAM_MIC_ARGS=
 EnvironmentFile=-%h/.config/netcam/mic.env
 ExecStart=/usr/local/bin/netcam mic $NETCAM_MIC_ARGS
 Restart=always

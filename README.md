@@ -24,6 +24,14 @@ build rather than reuse.
 - **Zero configuration:** receivers broadcast a subscription on the local
   network. The Pi streams to whoever subscribes, and closes the camera when
   nobody does.
+- **Microphone (Linux):** the camera's own mic shows up as the input "netcam
+  mic" in every app (PipeWire source). It sends uncompressed audio at the mic's
+  native format (C920: 16-bit stereo, 32 kHz) in 2 ms packets. Latency is
+  about 5 ms on one machine and about 15 ms Pi → app over home Wi-Fi with the
+  default 10 ms jitter buffer.
+- **Video only while watched:** the Linux receiver asks the Pi for video only
+  while an app has the camera open, so the C920 and the Wi-Fi stay idle
+  otherwise.
 - **macOS:** `netcam.app` plus a Camera Extension in `macos/`, using the
   same Rust core through a C API. The C API and the Mac static libraries are
   built and tested here. The Swift has never been compiled; see
@@ -35,12 +43,85 @@ build rather than reuse.
 | Machine | Do this once | Result |
 |---|---|---|
 | **Pi** (has the USB camera) | On the laptop: `packaging/pi/deploy.sh pi-bot` (asks for the Pi's sudo password) | `netcam-send.service`: idle until someone subscribes, then streams the first USB camera |
-| **Linux** computer | `cargo build --release && sudo packaging/linux/install.sh` | `netcam.service`: camera "netcam" at `/dev/video10`, always present, live while the Pi is up |
+| **Linux** computer | `cargo build --release && sudo packaging/linux/install.sh`, then as yourself `systemctl --user restart netcam-mic` | `netcam.service`: camera "netcam" at `/dev/video10`, always present, live while an app uses it. `netcam-mic.service` (per user): input "netcam mic" |
 | **Mac** | Build `macos/` in Xcode, copy to /Applications, click Install camera (`macos/README.md`) | Camera "netcam" in every app |
 
 All machines must be on the same network (or Wi-Fi Direct group), and UDP
 5000 (to receivers) and 5001 (to the Pi) must be open. Across routers, give
 receivers `--from <pi address>`.
+
+## The microphone
+
+```bash
+netcam send --mic auto            # default: the mic built into the camera being sent
+netcam send --source none --mic hw:CARD=seeed4micvoicec,DEV=0   # any ALSA mic, no video
+netcam mic                        # Linux receiver: PipeWire source "netcam mic"
+netcam mic --latency-ms 6         # smaller jitter buffer: faster, needs a clean link
+```
+
+How it's built for low latency and full quality:
+- **No codec.** 16-bit PCM (RTP "L16") at the mic's own rate and channel count,
+  probed from ALSA. Nothing is resampled or compressed on the Pi. 2 ms packets
+  are 500 packets/s, about 1.1 Mbit/s for the C920's 32 kHz stereo.
+- **Capture:** `arecord` straight from the hardware device (`hw:`), with
+  2 ms periods. `--mic auto` finds the camera's sound card through
+  `/dev/snd/by-id`, by the same USB serial as the camera, so it never picks the
+  Pi's other audio devices.
+- **Receiver: PipeWire's own RTP module** (`module-rtp-source`), run by
+  `netcam mic` in a small PipeWire client process. It creates the "netcam mic"
+  source, keeps a jitter buffer of `--latency-ms` (default 10), and follows the
+  Pi's clock with adaptive resampling, so there's no drift and no slowly
+  growing delay. The graph runs in 2 ms blocks while the mic is in use.
+- **Firewall-friendly:** `netcam mic` sends its heartbeat from UDP 5002,
+  receives the audio there, and relays it to PipeWire on localhost. ufw treats
+  the audio as a reply, as with the video, so no ports need opening. The relay
+  also gives loss statistics.
+- **Always on while `netcam mic` runs**, so push-to-talk never loses the first
+  syllable. The cost is about 1 Mbit/s, and the room's audio on your LAN
+  **unencrypted**.
+
+Measured on 2026-12-10, with test clicks timed against the sender's wall clock,
+read by an app (`pw-record`, unbuffered). The Pi's clock was about 4 ms behind
+the laptop's (UDP time probe), so subtract ~4 ms from the Wi-Fi rows.
+
+| Path | Jitter buffer | Latency median (p95) | Underruns in 18 s |
+|---|---|---|---|
+| same machine | 6 ms | 4.9 ms (10.9) | not counted |
+| Pi → laptop, Wi-Fi, video idle | 4 ms | 14.2 ms (17.1) | 66 (crackle) |
+| | 6 ms | 17.1 ms (21.5) | 4 |
+| | **10 ms (default)** | **18.8 ms (21.9)** | **1** |
+| | 20 ms | 37.2 ms (41.7) | 0 |
+| Pi → laptop, Wi-Fi, **while video streamed** | 20 ms | 80 ms (85) | 0 (smaller buffers crackled) |
+
+What limits it is the Wi-Fi, not the software. 45 Mbit/s of C920 video on the
+same link pushed round trips to a 32 ms median (p95 99 ms, against 3–6 ms
+idle). That's why video is now on-demand. This laptop also has **Wi-Fi power
+saving on**, which makes the radio doze and pick up packets in bursts.
+Turning it off (`sudo iw dev wlan0 set power_save off`, or
+`wifi.powersave = 2` in NetworkManager) should allow a 6 ms buffer cleanly
+(not yet measured). Wired or Wi-Fi Direct links may allow 4 ms.
+
+### Raneen's desk mic
+
+Raneen's `docs/DESK-MIC-SPEC.md` (proposed, not built) wants the ReSpeaker
+4-mic array on the Pi to feed whichever desktop is in use, through a
+Raneen-specific ZeroMQ source. netcam offers a simpler route: the Pi's mic
+becomes a **system microphone** on each desktop ("netcam mic", or any `--name`),
+and Raneen, Zoom or a browser simply picks it from the normal mic list. The
+platform layer still owns the device, as AD-16 wants, and Raneen needs no
+network-audio code.
+
+Blocker on pi-bot today: `raneen-core.service` holds the ReSpeaker (card
+`seeed4micvoicec`) exclusively through `arecord`, so netcam can't open it
+alongside (checked; not touched). The options, for a later decision:
+1. `raneen-core` captures through an ALSA `dsnoop` device, so netcam and
+   Raneen share the array; or
+2. netcam reads Raneen's planned ungated `pcm` stream instead of the device.
+
+For dictation, the desk mic would run at 16 kHz (Raneen's format) or the
+array's native rate, in 2 ms packets, with the same ~15 ms Wi-Fi latency.
+macOS needs its own audio plug-in for this (an Audio Server Plug-in, like
+BlackHole), which isn't built.
 
 ## netcam send: the camera side
 
@@ -502,6 +583,8 @@ but LemurCam needs H.264.
 
 ## Left to do
 
+0. **Pi:** re-run `packaging/pi/deploy.sh pi-bot`. The unit installed before
+   the mic fix blocks ALSA devices, so the Pi's mic can't open.
 1. Done 2026-12-10: both services installed (`netcam-send` on pi-bot, `netcam`
    on this laptop). With nothing configured, the laptop found the Pi by
    broadcast. The Pi streams the C920 at 29.4 fps (43–46 Mbit/s) and the laptop
@@ -521,3 +604,6 @@ but LemurCam needs H.264.
 7. Linux extras: a `.deb`, mDNS names, hardware JPEG decode if CPU matters,
    Zoom/Cheese spot checks.
 8. Optional: a Windows backend (MFCreateVirtualCamera).
+9. Mic: measure with Wi-Fi power saving off; decide how the ReSpeaker is
+   shared with raneen-core (see "Raneen's desk mic"); a macOS Audio Server
+   Plug-in; optional on-demand mode and encryption for the audio.
