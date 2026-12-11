@@ -20,6 +20,7 @@ pub struct V4l2Mjpeg {
     pub size: Size,
     pub fps: f64,
     streaming: bool,
+    stale: u32,
 }
 
 // The mmap'd buffers are only touched from the thread that owns the source.
@@ -92,7 +93,7 @@ impl V4l2Mjpeg {
         req.memory = v4l2::MEMORY_MMAP;
         v4l2::ioctl(fd, v4l2::VIDIOC_REQBUFS, &mut req).context("requesting capture buffers")?;
 
-        let mut me = Self { file, bufs: Vec::new(), card, size, fps, streaming: false };
+        let mut me = Self { file, bufs: Vec::new(), card, size, fps, streaming: false, stale: 0 };
         for i in 0..req.count {
             let mut b = Self::blank_buf();
             b.index = i;
@@ -133,13 +134,40 @@ impl FrameSource for V4l2Mjpeg {
         let fd = self.file.as_raw_fd();
         let mut b = Self::blank_buf();
         v4l2::ioctl(fd, v4l2::VIDIOC_DQBUF, &mut b).context("reading a frame from the camera")?;
+        // If the sender fell behind (slow Wi-Fi, many receivers), newer frames
+        // are already waiting: hand those back and use the newest, so delay
+        // never piles up. A slow link costs frames, not latency.
+        loop {
+            let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            if unsafe { libc::poll(&mut p, 1, 0) } <= 0 || p.revents & libc::POLLIN == 0 {
+                break;
+            }
+            let mut newer = Self::blank_buf();
+            if v4l2::ioctl(fd, v4l2::VIDIOC_DQBUF, &mut newer).is_err() {
+                break;
+            }
+            v4l2::ioctl(fd, v4l2::VIDIOC_QBUF, &mut b).context("requeueing capture buffer")?;
+            b = newer;
+            self.stale += 1;
+        }
         let at = Instant::now();
         let (ptr, len) = self.bufs[b.index as usize];
         let used = (b.bytesused as usize).min(len);
         out.clear();
         out.extend_from_slice(unsafe { std::slice::from_raw_parts(ptr as *const u8, used) });
         v4l2::ioctl(fd, v4l2::VIDIOC_QBUF, &mut b).context("requeueing capture buffer")?;
-        Ok(Captured { at })
+        // The driver stamps each buffer with its capture time (monotonic
+        // clock): how long did this frame wait before we took it?
+        let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+        let now_us = now.tv_sec as i64 * 1_000_000 + now.tv_nsec as i64 / 1000;
+        let cap_us = b.timestamp.tv_sec as i64 * 1_000_000 + b.timestamp.tv_usec as i64;
+        let queued = if cap_us > 0 && now_us >= cap_us && now_us - cap_us < 5_000_000 {
+            std::time::Duration::from_micros((now_us - cap_us) as u64)
+        } else {
+            std::time::Duration::ZERO
+        };
+        Ok(Captured { at, stale_dropped: std::mem::take(&mut self.stale), queued })
     }
 }
 

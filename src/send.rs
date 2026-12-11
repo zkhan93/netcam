@@ -207,6 +207,8 @@ fn video_loop(cfg: &Config, sock: &UdpSocket, hub: &Hub, mut open: Box<SourceFac
         };
 
         let (mut frames, mut bytes, mut bad, mut send_errors) = (0u64, 0u64, 0u64, 0u64);
+        let (mut stale, mut send_time, mut send_max, mut age_sum, mut age_max) =
+            (0u64, Duration::ZERO, Duration::ZERO, Duration::ZERO, Duration::ZERO);
         let mut stats_at = Instant::now() + Duration::from_secs(10);
         let mut first = true;
         loop {
@@ -250,6 +252,7 @@ fn video_loop(cfg: &Config, sock: &UdpSocket, hub: &Hub, mut open: Box<SourceFac
             }
             // 90 kHz RTP clock from the capture time.
             let ts = ((cap.at - start).as_micros() * 9 / 100) as u32;
+            let t0 = Instant::now();
             pay.packetize(&info, ts, |pkt| {
                 for to in &targets {
                     if crate::net::send_with_tos(sock, pkt, *to, crate::net::TOS_VIDEO).is_err() {
@@ -257,20 +260,37 @@ fn video_loop(cfg: &Config, sock: &UdpSocket, hub: &Hub, mut open: Box<SourceFac
                     }
                 }
             });
+            // How long sending took (all receivers), and how old the frame
+            // was when its last packet left: the sender's share of latency.
+            let sent = Instant::now();
+            send_time += sent - t0;
+            send_max = send_max.max(sent - t0);
+            let age = (sent - cap.at) + cap.queued; // capture -> last packet sent
+            age_sum += age;
+            age_max = age_max.max(age);
+            stale += cap.stale_dropped as u64;
             frames += 1;
             bytes += info.scan.len() as u64;
 
             let now = Instant::now();
             if now >= stats_at {
+                let n = frames.max(1) as u32;
                 eprintln!(
-                    "netcam: {:.1} fps, {:.1} Mbit/s per receiver, {} receivers, {} frames skipped, {} send errors",
+                    "netcam: {:.1} fps, {:.1} Mbit/s per receiver, {} receivers | send {:.1} ms/frame (max {:.0}), \
+                     capture-to-sent {:.1} ms (max {:.0}), {} stale frames dropped, {} bad, {} send errors",
                     frames as f64 / 10.0,
                     bytes as f64 * 8.0 / 10.0 / 1e6,
                     targets.len(),
+                    (send_time / n).as_secs_f64() * 1e3,
+                    send_max.as_secs_f64() * 1e3,
+                    (age_sum / n).as_secs_f64() * 1e3,
+                    age_max.as_secs_f64() * 1e3,
+                    stale,
                     bad,
                     send_errors
                 );
-                (frames, bytes) = (0, 0);
+                (frames, bytes, stale) = (0, 0, 0);
+                (send_time, send_max, age_sum, age_max) = (Duration::ZERO, Duration::ZERO, Duration::ZERO, Duration::ZERO);
                 stats_at = now + Duration::from_secs(10);
             }
         }
