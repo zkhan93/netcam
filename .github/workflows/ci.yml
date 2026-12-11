@@ -35,7 +35,7 @@ jobs:
       - name: Build (Raspberry Pi, aarch64 musl)
         env:
           RUSTFLAGS: -C linker=rust-lld -C link-self-contained=yes
-        run: cargo build --release --target aarch64-unknown-linux-musl
+        run: cargo build --release --no-default-features --target aarch64-unknown-linux-musl  # Pi: hardware encode, no C++ OpenH264
 
       # Links tests/c/ffi_test.c against libnetcam.a and runs it with a test sender.
       - name: C API test
