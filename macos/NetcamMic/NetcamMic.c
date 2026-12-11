@@ -254,6 +254,19 @@ static Boolean IsInput(const AudioObjectPropertyAddress *a) {
     return a->mScope == kAudioObjectPropertyScopeInput || a->mScope == kAudioObjectPropertyScopeGlobal;
 }
 
+// Log (rate-limited) any property Core Audio asks for that we don't know, as a
+// readable four-character code: Core Audio drops a device if a property it
+// needs is missing, and its own log hides which one.
+static void LogUnknown(const char *what, AudioObjectID obj, const AudioObjectPropertyAddress *a) {
+    static _Atomic int logged = 0;
+    if (atomic_fetch_add(&logged, 1) >= 200) return;
+    UInt32 s = a->mSelector, sc = a->mScope;
+    char sel[5] = {(char)(s >> 24), (char)(s >> 16), (char)(s >> 8), (char)s, 0};
+    char scope[5] = {(char)(sc >> 24), (char)(sc >> 16), (char)(sc >> 8), (char)sc, 0};
+    os_log(sLog, "netcam mic: %{public}s: unknown property '%{public}s' scope '%{public}s' on object %u", what, sel, scope,
+           (unsigned)obj);
+}
+
 // ---- HasProperty ----
 
 static Boolean NM_HasProperty(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid,
@@ -270,6 +283,11 @@ static Boolean NM_HasProperty(AudioServerPlugInDriverRef d, AudioObjectID obj, p
         case kAudioPlugInPropertyDeviceList:
         case kAudioPlugInPropertyTranslateUIDToDevice:
         case kAudioPlugInPropertyResourceBundle:
+        case kAudioPlugInPropertyBoxList:
+        case kAudioPlugInPropertyTranslateUIDToBox:
+        case kAudioPlugInPropertyClockDeviceList:
+        case kAudioPlugInPropertyTranslateUIDToClockDevice:
+        case kAudioObjectPropertyCustomPropertyInfoList:
             return true;
         }
         return false;
@@ -294,6 +312,7 @@ static Boolean NM_HasProperty(AudioServerPlugInDriverRef d, AudioObjectID obj, p
         case kAudioDevicePropertyIsHidden:
         case kAudioDevicePropertyZeroTimeStampPeriod:
         case kAudioDevicePropertyStreams:
+        case kAudioObjectPropertyCustomPropertyInfoList:
             return true;
         case kAudioDevicePropertyDeviceCanBeDefaultDevice:
         case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
@@ -319,6 +338,7 @@ static Boolean NM_HasProperty(AudioServerPlugInDriverRef d, AudioObjectID obj, p
         case kAudioStreamPropertyPhysicalFormat:
         case kAudioStreamPropertyAvailableVirtualFormats:
         case kAudioStreamPropertyAvailablePhysicalFormats:
+        case kAudioObjectPropertyCustomPropertyInfoList:
             return true;
         }
         return false;
@@ -342,7 +362,10 @@ static OSStatus NM_GetPropertyDataSize(AudioServerPlugInDriverRef d, AudioObject
                                        const AudioObjectPropertyAddress *a, UInt32 qsize, const void *q,
                                        UInt32 *outDataSize) {
     (void)qsize; (void)q;
-    if (!NM_HasProperty(d, obj, pid, a)) return kAudioHardwareUnknownPropertyError;
+    if (!NM_HasProperty(d, obj, pid, a)) {
+        LogUnknown("GetPropertyDataSize", obj, a);
+        return kAudioHardwareUnknownPropertyError;
+    }
     switch (a->mSelector) {
     case kAudioObjectPropertyBaseClass:
     case kAudioObjectPropertyClass:
@@ -350,7 +373,14 @@ static OSStatus NM_GetPropertyDataSize(AudioServerPlugInDriverRef d, AudioObject
         return kAudioHardwareNoError;
     case kAudioObjectPropertyOwner:
     case kAudioPlugInPropertyTranslateUIDToDevice:
+    case kAudioPlugInPropertyTranslateUIDToBox:
+    case kAudioPlugInPropertyTranslateUIDToClockDevice:
         *outDataSize = sizeof(AudioObjectID);
+        return kAudioHardwareNoError;
+    case kAudioPlugInPropertyBoxList:
+    case kAudioPlugInPropertyClockDeviceList:
+    case kAudioObjectPropertyCustomPropertyInfoList:
+        *outDataSize = 0; // no boxes, no clock devices, no custom properties
         return kAudioHardwareNoError;
     case kAudioObjectPropertyName:
     case kAudioObjectPropertyManufacturer:
@@ -404,7 +434,10 @@ static OSStatus NM_GetPropertyDataSize(AudioServerPlugInDriverRef d, AudioObject
 static OSStatus NM_GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid,
                                    const AudioObjectPropertyAddress *a, UInt32 qsize, const void *q,
                                    UInt32 inDataSize, UInt32 *outDataSize, void *outData) {
-    if (!NM_HasProperty(d, obj, pid, a)) return kAudioHardwareUnknownPropertyError;
+    if (!NM_HasProperty(d, obj, pid, a)) {
+        LogUnknown("GetPropertyData", obj, a);
+        return kAudioHardwareUnknownPropertyError;
+    }
 
     if (obj == kObjectID_PlugIn) {
         switch (a->mSelector) {
@@ -425,7 +458,19 @@ static OSStatus NM_GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o
             RETURN_VALUE(AudioObjectID, found);
         }
         case kAudioPlugInPropertyResourceBundle: RETURN_CFSTRING("");
+        case kAudioPlugInPropertyBoxList:
+        case kAudioPlugInPropertyClockDeviceList:
+        case kAudioObjectPropertyCustomPropertyInfoList:
+            *outDataSize = 0;
+            return kAudioHardwareNoError;
+        case kAudioPlugInPropertyTranslateUIDToBox:
+        case kAudioPlugInPropertyTranslateUIDToClockDevice:
+            RETURN_VALUE(AudioObjectID, kAudioObjectUnknown);
         }
+    }
+    if (a->mSelector == kAudioObjectPropertyCustomPropertyInfoList) {
+        *outDataSize = 0;
+        return kAudioHardwareNoError;
     }
 
     if (obj == kObjectID_Device) {
@@ -517,6 +562,7 @@ static OSStatus NM_GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o
         }
         }
     }
+    LogUnknown("GetPropertyData (no value)", obj, a);
     return kAudioHardwareUnknownPropertyError;
 }
 
