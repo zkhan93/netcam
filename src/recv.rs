@@ -30,6 +30,9 @@ pub struct Config {
     /// there answers (zero configuration).
     pub from: Option<String>,
     pub verbose: bool,
+    /// Read the sender's test-pattern latency stamp from each frame and log
+    /// capture-to-display latency.
+    pub measure: bool,
     /// When set to true, `run` returns (used by the C API's stop call).
     pub stop: Option<Arc<AtomicBool>>,
 }
@@ -65,6 +68,9 @@ pub fn run_with_socket(cfg: &Config, sock: std::net::UdpSocket, cam: &mut dyn Ca
     let mut stats_at = Instant::now() + Duration::from_secs(10);
     let mut frames_since = 0u64;
     let mut signal = false;
+    let mut h264 = H264Rx::new();
+    let mut last_key_request = Instant::now() - Duration::from_secs(1);
+    let mut latencies: Vec<f64> = Vec::new();
     if cfg.from.is_none() {
         sock.set_broadcast(true)?;
     }
@@ -93,7 +99,11 @@ pub fn run_with_socket(cfg: &Config, sock: std::net::UdpSocket, cam: &mut dyn Ca
             signal = live;
             if live {
                 let (w, h) = depay.size();
-                eprintln!("netcam: stream up ({w}x{h} JPEG)");
+                if w > 0 {
+                    eprintln!("netcam: stream up ({w}x{h} JPEG)");
+                } else {
+                    eprintln!("netcam: stream up (H.264)");
+                }
             } else {
                 eprintln!("netcam: no signal");
             }
@@ -124,6 +134,19 @@ pub fn run_with_socket(cfg: &Config, sock: std::net::UdpSocket, cam: &mut dyn Ca
                     ms(t_write, frames_since),
                 );
                 (t_decode, t_convert, t_write) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
+                if cfg.measure && !latencies.is_empty() {
+                    latencies.sort_by(|a, b| a.total_cmp(b));
+                    let q = |f: f64| latencies[((latencies.len() - 1) as f64 * f) as usize];
+                    eprintln!(
+                        "netcam: latency (stamp to frame written) over {} frames: min {:.1} median {:.1} p95 {:.1} max {:.1} ms",
+                        latencies.len(),
+                        q(0.0),
+                        q(0.5),
+                        q(0.95),
+                        q(1.0)
+                    );
+                    latencies.clear();
+                }
             }
             frames_since = 0;
             stats_at = now + Duration::from_secs(10);
@@ -146,13 +169,35 @@ pub fn run_with_socket(cfg: &Config, sock: std::net::UdpSocket, cam: &mut dyn Ca
                 eprintln!("netcam: following sender {from} (ssrc {:08x})", hdr.ssrc);
             }
         }
-        let Some(jpeg) = depay.push(&hdr, payload) else { continue };
-
         let t0 = Instant::now();
-        match decode_rgb(&jpeg, &mut rgb) {
-            Ok((w, h)) => {
-                let t1 = Instant::now();
-                frame::rgb_to_yuyv(&rgb, w, h, size, &mut out);
+        let decoded = match hdr.payload_type {
+            crate::rtpjpeg::PAYLOAD_TYPE => {
+                let Some(jpeg) = depay.push(&hdr, payload) else { continue };
+                decode_rgb(&jpeg, &mut rgb).map(|(w, h)| {
+                    let t1 = Instant::now();
+                    frame::rgb_to_yuyv(&rgb, w, h, size, &mut out);
+                    t1
+                })
+            }
+            crate::h264::PAYLOAD_TYPE => match h264.push(&hdr, payload, size, &mut out) {
+                H264Step::Nothing => continue,
+                H264Step::NeedKeyframe => {
+                    // The sender's control port is where its packets come from.
+                    if last_key_request.elapsed() > Duration::from_millis(500) {
+                        let _ = sock.send_to(&control::encode(&control::Message::Keyframe), from);
+                        last_key_request = Instant::now();
+                        if cfg.verbose {
+                            eprintln!("netcam: lost H.264 packets, asked {from} for a keyframe");
+                        }
+                    }
+                    continue;
+                }
+                H264Step::Frame(r) => r,
+            },
+            _ => continue,
+        };
+        match decoded {
+            Ok(t1) => {
                 let t2 = Instant::now();
                 cam.write_frame(&out)?;
                 t_decode += t1 - t0;
@@ -160,6 +205,11 @@ pub fn run_with_socket(cfg: &Config, sock: std::net::UdpSocket, cam: &mut dyn Ca
                 t_write += t2.elapsed();
                 last_frame = Some(Instant::now());
                 frames_since += 1;
+                if cfg.measure
+                    && let Some(st) = crate::stamp::read_yuyv(&out, size.width as usize)
+                {
+                    latencies.push(crate::stamp::age_ms(st, crate::stamp::now_us()));
+                }
             }
             Err(e) => {
                 decode_errors += 1;
@@ -167,6 +217,72 @@ pub fn run_with_socket(cfg: &Config, sock: std::net::UdpSocket, cam: &mut dyn Ca
                     eprintln!("netcam: undecodable frame: {e}");
                 }
             }
+        }
+    }
+}
+
+enum H264Step {
+    Nothing,
+    NeedKeyframe,
+    /// Decoded and converted into `out`; carries the decode-finished time.
+    Frame(Result<Instant>),
+}
+
+/// H.264 receive path: RTP -> access units -> OpenH264 -> YUYV.
+struct H264Rx {
+    depay: crate::h264::Depacketizer,
+    #[cfg(feature = "h264")]
+    decoder: Option<openh264::decoder::Decoder>,
+    #[cfg_attr(feature = "h264", allow(dead_code))]
+    warned: bool,
+}
+
+impl H264Rx {
+    fn new() -> Self {
+        Self {
+            depay: crate::h264::Depacketizer::new(),
+            #[cfg(feature = "h264")]
+            decoder: None,
+            warned: false,
+        }
+    }
+
+    fn push(&mut self, hdr: &rtp::RtpHeader, payload: &[u8], size: frame::Size, out: &mut [u8]) -> H264Step {
+        use crate::h264::Depacketized;
+        let au = match self.depay.push(hdr, payload) {
+            None => return H264Step::Nothing,
+            Some(Depacketized::Lost) => return H264Step::NeedKeyframe,
+            Some(Depacketized::Frame { au, .. }) => au,
+        };
+        #[cfg(feature = "h264")]
+        {
+            use openh264::formats::YUVSource;
+            if self.decoder.is_none() {
+                match openh264::decoder::Decoder::new() {
+                    Ok(d) => self.decoder = Some(d),
+                    Err(e) => return H264Step::Frame(Err(anyhow::anyhow!("H.264 decoder: {e}"))),
+                }
+            }
+            let dec = self.decoder.as_mut().unwrap();
+            match dec.decode(&au) {
+                Ok(Some(yuv)) => {
+                    let t1 = Instant::now();
+                    let (w, h) = yuv.dimensions();
+                    frame::yuv420_to_yuyv(yuv.y(), yuv.u(), yuv.v(), yuv.strides(), w, h, size, out);
+                    H264Step::Frame(Ok(t1))
+                }
+                Ok(None) => H264Step::Nothing,
+                Err(e) => H264Step::Frame(Err(anyhow::anyhow!("H.264 decode: {e}"))),
+            }
+        }
+        #[cfg(not(feature = "h264"))]
+        {
+            let _ = (au, size, out);
+            if !self.warned {
+                self.warned = true;
+                eprintln!("netcam: received H.264 but this build has no decoder (feature h264)");
+            }
+            H264Step::Nothing
         }
     }
 }

@@ -9,8 +9,10 @@ pub mod audio_rx;
 pub mod camera;
 pub mod capture;
 pub mod control;
+pub mod encode;
 pub mod ffi;
 pub mod frame;
+pub mod h264;
 pub mod jpeg_tables;
 #[cfg(target_os = "linux")]
 pub mod m2m;
@@ -22,5 +24,6 @@ pub mod rtp;
 pub mod rtpjpeg;
 pub mod rtpjpeg_pay;
 pub mod send;
+pub mod stamp;
 #[cfg(target_os = "linux")]
 pub mod v4l2;

@@ -15,7 +15,8 @@ case "$arch" in
 esac
 rustup target add "$target" >/dev/null
 # Static binary, linked with Rust's own linker: no cross C toolchain needed.
-RUSTFLAGS="-C linker=rust-lld -C link-self-contained=yes" cargo build --release --target "$target"
+# --no-default-features: the Pi encodes in hardware and needs no C++ OpenH264.
+RUSTFLAGS="-C linker=rust-lld -C link-self-contained=yes" cargo build --release --no-default-features --target "$target"
 ssh "$host" mkdir -p netcam
 scp -q "target/$target/release/netcam" packaging/pi/netcam-send.service packaging/pi/install.sh "$host":netcam/
 ssh -t "$host" sudo netcam/install.sh

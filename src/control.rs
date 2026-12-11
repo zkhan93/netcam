@@ -10,6 +10,8 @@
 //!   goes back to the heartbeat's source address.
 //! - `NETCAM/1 SUBSCRIBE AUDIO <port>`: microphone; audio goes to the
 //!   heartbeat's source IP at `<port>`.
+//! - `NETCAM/1 KEYFRAME`: a video receiver lost packets of an H.264 stream
+//!   (or just joined) and asks for a keyframe now.
 //! - `NETCAM/1 AUDIO L16 <rate> <channels> <ptime_ms>`: the sender's reply to
 //!   an audio heartbeat: the format of the audio RTP stream (16-bit big-endian
 //!   PCM, RFC 3551 "L16"), so the receiver can set up its microphone.
@@ -44,6 +46,7 @@ pub enum Message {
     SubscribeVideo,
     SubscribeAudio { port: u16 },
     Audio(AudioFormat),
+    Keyframe,
 }
 
 pub fn is_heartbeat(b: &[u8]) -> bool {
@@ -58,6 +61,7 @@ pub fn parse(b: &[u8]) -> Option<Message> {
     }
     match (w.next()?, w.next()) {
         ("SUBSCRIBE", None) => Some(Message::SubscribeVideo),
+        ("KEYFRAME", None) => Some(Message::Keyframe),
         ("SUBSCRIBE", Some("AUDIO")) => Some(Message::SubscribeAudio { port: w.next()?.parse().ok()? }),
         ("AUDIO", Some("L16")) => {
             let rate = w.next()?.parse().ok()?;
@@ -75,6 +79,7 @@ pub fn parse(b: &[u8]) -> Option<Message> {
 pub fn encode(m: &Message) -> Vec<u8> {
     match m {
         Message::SubscribeVideo => HEARTBEAT.to_vec(),
+        Message::Keyframe => b"NETCAM/1 KEYFRAME".to_vec(),
         Message::SubscribeAudio { port } => format!("NETCAM/1 SUBSCRIBE AUDIO {port}").into_bytes(),
         Message::Audio(f) => format!("NETCAM/1 AUDIO L16 {} {} {}", f.rate, f.channels, f.ptime_ms).into_bytes(),
     }
@@ -140,6 +145,7 @@ mod tests {
         for m in [
             Message::SubscribeVideo,
             Message::SubscribeAudio { port: 5002 },
+            Message::Keyframe,
             Message::Audio(AudioFormat { rate: 32000, channels: 2, ptime_ms: 2 }),
         ] {
             assert_eq!(parse(&encode(&m)), Some(m));

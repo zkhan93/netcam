@@ -99,6 +99,7 @@ pub unsafe extern "C" fn netcam_receiver_start(
         idle: Duration::from_millis(1000),
         from,
         verbose: false,
+        measure: false,
         stop: Some(stop.clone()),
     };
     let uyvy = (pixel_format == PIXEL_UYVY).then(Vec::new);

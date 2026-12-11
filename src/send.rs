@@ -27,6 +27,15 @@ pub struct Config {
 }
 
 pub type SourceFactory = dyn FnMut() -> Result<Box<dyn FrameSource>> + Send;
+pub type EncoderFactory = dyn FnMut() -> Result<Box<dyn crate::encode::VideoEncoder>> + Send;
+
+/// How video goes on the wire.
+pub enum Codec {
+    /// The camera's own JPEGs as RTP/JPEG (no re-encode; ~80 Mbit/s at 720p).
+    Mjpeg,
+    /// Re-encoded to H.264 (RTP payload 97), at a fraction of the bitrate.
+    H264(Box<EncoderFactory>),
+}
 pub type AudioFactory = dyn FnMut() -> Result<Box<dyn AudioSource>> + Send;
 
 #[derive(Default)]
@@ -34,6 +43,8 @@ struct Subs {
     video: HashMap<SocketAddr, Instant>,
     audio: HashMap<SocketAddr, Instant>,
     audio_format: Option<AudioFormat>,
+    /// A video receiver joined or asked for a keyframe (H.264).
+    keyframe_wanted: bool,
 }
 
 type Hub = Arc<Mutex<Subs>>;
@@ -60,8 +71,10 @@ fn control_loop(sock: Arc<UdpSocket>, hub: Hub, audio_enabled: bool) {
                 Some(Message::SubscribeVideo) => {
                     if s.video.insert(from, Instant::now()).is_none() {
                         eprintln!("netcam: video receiver {from} subscribed");
+                        s.keyframe_wanted = true; // so it gets a picture at once
                     }
                 }
+                Some(Message::Keyframe) => s.keyframe_wanted = true,
                 Some(Message::SubscribeAudio { port }) if audio_enabled => {
                     let to = SocketAddr::new(from.ip(), port);
                     if s.audio.insert(to, Instant::now()).is_none() {
@@ -86,7 +99,7 @@ fn control_loop(sock: Arc<UdpSocket>, hub: Hub, audio_enabled: bool) {
     }
 }
 
-pub fn run(cfg: &Config, video: Option<Box<SourceFactory>>, audio: Option<Box<AudioFactory>>) -> Result<()> {
+pub fn run(cfg: &Config, video: Option<(Box<SourceFactory>, Codec)>, audio: Option<Box<AudioFactory>>) -> Result<()> {
     let sock = UdpSocket::bind(("0.0.0.0", cfg.control_port))
         .with_context(|| format!("binding control port {}", cfg.control_port))?;
     let _ = socket2::SockRef::from(&sock).set_send_buffer_size(4 << 20);
@@ -113,7 +126,7 @@ pub fn run(cfg: &Config, video: Option<Box<SourceFactory>>, audio: Option<Box<Au
         None => None,
     };
     match video {
-        Some(open) => video_loop(cfg, &sock, &hub, open),
+        Some((open, codec)) => video_loop(cfg, &sock, &hub, open, codec),
         None => {
             if let Some(t) = audio_thread {
                 let _ = t.join();
@@ -186,8 +199,10 @@ fn audio_loop(sock: Arc<UdpSocket>, hub: Hub, mut open: Box<AudioFactory>) {
     }
 }
 
-fn video_loop(cfg: &Config, sock: &UdpSocket, hub: &Hub, mut open: Box<SourceFactory>) -> Result<()> {
+fn video_loop(cfg: &Config, sock: &UdpSocket, hub: &Hub, mut open: Box<SourceFactory>, mut codec: Codec) -> Result<()> {
     let mut pay = Packetizer::new(ssrc(), cfg.mtu);
+    let mut pay264 = crate::h264::Packetizer::new(ssrc() ^ 0x0f0f_0f0f, cfg.mtu);
+    let mut last_key_request = Instant::now() - Duration::from_secs(1);
     let start = Instant::now();
     let mut frame = Vec::with_capacity(512 * 1024);
     let mut targets: Vec<SocketAddr> = Vec::new();
@@ -206,7 +221,25 @@ fn video_loop(cfg: &Config, sock: &UdpSocket, hub: &Hub, mut open: Box<SourceFac
             }
         };
 
+        // The encoder (H.264) lives as long as the camera is open, so the
+        // hardware is free while nobody watches.
+        let mut encoder = match &mut codec {
+            Codec::Mjpeg => None,
+            Codec::H264(make) => match make() {
+                Ok(e) => {
+                    eprintln!("netcam: encoder: {}", e.describe());
+                    Some(e)
+                }
+                Err(e) => {
+                    eprintln!("netcam: cannot start the H.264 encoder: {e:#}; retrying in 5 s");
+                    drop(src);
+                    std::thread::sleep(Duration::from_secs(5));
+                    continue;
+                }
+            },
+        };
         let (mut frames, mut bytes, mut bad, mut send_errors) = (0u64, 0u64, 0u64, 0u64);
+        let mut encode_time = Duration::ZERO;
         let (mut stale, mut send_time, mut send_max, mut age_sum, mut age_max) =
             (0u64, Duration::ZERO, Duration::ZERO, Duration::ZERO, Duration::ZERO);
         let mut stats_at = Instant::now() + Duration::from_secs(10);
@@ -230,36 +263,69 @@ fn video_loop(cfg: &Config, sock: &UdpSocket, hub: &Hub, mut open: Box<SourceFac
                     break;
                 }
             };
-            let info = match parse(&frame) {
-                Ok(i) => i,
-                Err(e) => {
-                    bad += 1;
-                    if cfg.verbose || bad == 1 {
-                        eprintln!("netcam: skipping frame: {e}");
-                    }
-                    continue;
-                }
-            };
-            if first {
-                first = false;
-                let kind = if info.kind & 63 == 0 { "4:2:2" } else { "4:2:0" };
-                eprintln!(
-                    "netcam: streaming {}x{} JPEG {kind} (first frame {} KB)",
-                    info.width,
-                    info.height,
-                    info.scan.len() / 1024
-                );
-            }
             // 90 kHz RTP clock from the capture time.
             let ts = ((cap.at - start).as_micros() * 9 / 100) as u32;
-            let t0 = Instant::now();
-            pay.packetize(&info, ts, |pkt| {
+            let mut send = |pkt: &[u8]| {
                 for to in &targets {
                     if crate::net::send_with_tos(sock, pkt, *to, crate::net::TOS_VIDEO).is_err() {
                         send_errors += 1;
                     }
                 }
-            });
+            };
+            let t0;
+            let payload_bytes;
+            if let Some(enc) = encoder.as_mut() {
+                let want_key = std::mem::take(&mut hub.lock().unwrap().keyframe_wanted);
+                if want_key && last_key_request.elapsed() > Duration::from_millis(300) {
+                    enc.force_keyframe();
+                    last_key_request = Instant::now();
+                }
+                let te = Instant::now();
+                let out = match enc.encode(&frame) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        bad += 1;
+                        if cfg.verbose || bad == 1 {
+                            eprintln!("netcam: encode failed: {e:#}");
+                        }
+                        continue;
+                    }
+                };
+                encode_time += te.elapsed();
+                if first && !out.is_empty() {
+                    first = false;
+                    eprintln!("netcam: streaming H.264 (first access unit {} KB)", out[0].au.len() / 1024);
+                }
+                t0 = Instant::now();
+                payload_bytes = out.iter().map(|e| e.au.len()).sum::<usize>();
+                for e in &out {
+                    pay264.packetize(&e.au, ts, &mut send);
+                }
+            } else {
+                let info = match parse(&frame) {
+                    Ok(i) => i,
+                    Err(e) => {
+                        bad += 1;
+                        if cfg.verbose || bad == 1 {
+                            eprintln!("netcam: skipping frame: {e}");
+                        }
+                        continue;
+                    }
+                };
+                if first {
+                    first = false;
+                    let kind = if info.kind & 63 == 0 { "4:2:2" } else { "4:2:0" };
+                    eprintln!(
+                        "netcam: streaming {}x{} JPEG {kind} (first frame {} KB)",
+                        info.width,
+                        info.height,
+                        info.scan.len() / 1024
+                    );
+                }
+                t0 = Instant::now();
+                payload_bytes = info.scan.len();
+                pay.packetize(&info, ts, &mut send);
+            }
             // How long sending took (all receivers), and how old the frame
             // was when its last packet left: the sender's share of latency.
             let sent = Instant::now();
@@ -270,17 +336,18 @@ fn video_loop(cfg: &Config, sock: &UdpSocket, hub: &Hub, mut open: Box<SourceFac
             age_max = age_max.max(age);
             stale += cap.stale_dropped as u64;
             frames += 1;
-            bytes += info.scan.len() as u64;
+            bytes += payload_bytes as u64;
 
             let now = Instant::now();
             if now >= stats_at {
                 let n = frames.max(1) as u32;
                 eprintln!(
-                    "netcam: {:.1} fps, {:.1} Mbit/s per receiver, {} receivers | send {:.1} ms/frame (max {:.0}), \
+                    "netcam: {:.1} fps, {:.1} Mbit/s per receiver, {} receivers | encode {:.1} ms/frame, send {:.1} ms/frame (max {:.0}), \
                      capture-to-sent {:.1} ms (max {:.0}), {} stale frames dropped, {} bad, {} send errors",
                     frames as f64 / 10.0,
                     bytes as f64 * 8.0 / 10.0 / 1e6,
                     targets.len(),
+                    (encode_time / n).as_secs_f64() * 1e3,
                     (send_time / n).as_secs_f64() * 1e3,
                     send_max.as_secs_f64() * 1e3,
                     (age_sum / n).as_secs_f64() * 1e3,
@@ -289,7 +356,7 @@ fn video_loop(cfg: &Config, sock: &UdpSocket, hub: &Hub, mut open: Box<SourceFac
                     bad,
                     send_errors
                 );
-                (frames, bytes, stale) = (0, 0, 0);
+                (frames, bytes, stale, encode_time) = (0, 0, 0, Duration::ZERO);
                 (send_time, send_max, age_sum, age_max) = (Duration::ZERO, Duration::ZERO, Duration::ZERO, Duration::ZERO);
                 stats_at = now + Duration::from_secs(10);
             }

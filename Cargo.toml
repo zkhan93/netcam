@@ -9,6 +9,13 @@ description = "Share a camera over the network as a native webcam"
 # rlib for the netcam command; staticlib for the macOS Camera Extension (C API).
 crate-type = ["rlib", "staticlib"]
 
+[features]
+# H.264 decode (receivers) and software encode via OpenH264, built from bundled
+# C++ source. The Pi sender is built without it (--no-default-features):
+# it encodes in hardware and needs no C++ toolchain.
+default = ["h264"]
+h264 = ["dep:openh264"]
+
 [dependencies]
 anyhow = "1.0.105"
 jpeg-encoder = "0.7.1"
@@ -17,3 +24,4 @@ libc = "0.2.191"
 socket2 = "0.6.5"
 zune-core = "0.5.4"
 zune-jpeg = "0.5.15"
+openh264 = { version = "0.9.10", optional = true }

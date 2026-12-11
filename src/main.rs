@@ -29,6 +29,11 @@ SEND OPTIONS:
     --size WxH       capture size to ask the camera for       [default: 1280x720]
     --fps N          capture frame rate to ask for            [default: 30]
     --mtu N          max RTP packet size in bytes             [default: 1400]
+    --codec C        'mjpeg' (camera JPEGs as-is) or 'h264'    [default: mjpeg]
+    --encoder E      for h264: 'hw' (Pi 4: CPU JPEG decode + hardware H.264),
+                     'hw-decode' (all hardware; experimental), 'soft' (OpenH264),
+                     'auto' (hw on a Pi 4, else soft)          [default: auto]
+    --bitrate N      H.264 bitrate, e.g. 8M                    [default: 8M]
     --source none    send no video (microphone only)
     --mic MIC        'auto' = the camera's own mic, an ALSA device such as
                      hw:CARD=C920,DEV=0, 'test' (clicks), or 'none' [default: auto]
@@ -46,6 +51,8 @@ RECV OPTIONS:
     --size WxH       camera resolution apps see                [default: 1280x720]
     --fps N          camera frame rate apps see                [default: 30]
     --idle-ms N      show 'no signal' after N ms silence       [default: 1000]
+    --measure        read the test pattern's latency stamp from each frame
+                     and log capture-to-display latency (sender: --source test)
 
 MIC OPTIONS (netcam mic):
     --from HOST[:PORT]  sender to subscribe to             [default: broadcast]
@@ -83,6 +90,10 @@ fn main() -> Result<()> {
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables, unused_assignments))]
     let mut name = "netcam mic".to_string();
     let mut seconds = 20u64;
+    let mut codec = "mjpeg".to_string();
+    let mut encoder = "auto".to_string();
+    let mut bitrate = 8_000_000u32;
+    let mut measure = false;
 
     while let Some(arg) = p.next()? {
         match arg {
@@ -112,6 +123,10 @@ fn main() -> Result<()> {
             Long("latency-ms") => latency_ms = p.value()?.parse()?,
             Long("name") => name = p.value()?.string()?,
             Long("seconds") => seconds = p.value()?.parse()?,
+            Long("codec") => codec = p.value()?.string()?,
+            Long("encoder") => encoder = p.value()?.string()?,
+            Long("bitrate") => bitrate = parse_bitrate(&p.value()?.string()?)?,
+            Long("measure") => measure = true,
             Long("control-port") => control_port = p.value()?.parse()?,
             Short('v') | Long("verbose") => verbose = true,
             Value(v) if cmd.is_none() => cmd = Some(v.string()?),
@@ -130,6 +145,7 @@ fn main() -> Result<()> {
                 idle: Duration::from_millis(idle_ms),
                 from,
                 verbose,
+                measure,
                 stop: None,
             };
             let mut cam = open_camera(&device, null, size, fps)?;
@@ -140,11 +156,12 @@ fn main() -> Result<()> {
                 .iter()
                 .map(|t| resolve(t))
                 .collect::<Result<Vec<SocketAddr>>>()?;
-            let video: Option<Box<send::SourceFactory>> = if source == "none" {
+            let video: Option<(Box<send::SourceFactory>, send::Codec)> = if source == "none" {
                 None
             } else {
-                let source = source.clone();
-                Some(Box::new(move || open_source(&source, size, fps, !slow_exposure)))
+                let src = source.clone();
+                let open: Box<send::SourceFactory> = Box::new(move || open_source(&src, size, fps, !slow_exposure));
+                Some((open, make_codec(&codec, &encoder, size, fps, bitrate)?))
             };
             let audio = audio_factory(&mic, &source, mic_rate, mic_channels)?;
             if video.is_none() && audio.is_none() {
@@ -168,6 +185,56 @@ fn main() -> Result<()> {
             std::process::exit(2);
         }
     }
+}
+
+fn parse_bitrate(s: &str) -> Result<u32> {
+    let (num, mult) = match s.strip_suffix(['M', 'm']) {
+        Some(n) => (n, 1_000_000.0),
+        None => match s.strip_suffix(['K', 'k']) {
+            Some(n) => (n, 1_000.0),
+            None => (s, 1.0),
+        },
+    };
+    Ok((num.parse::<f64>().context("bad --bitrate")? * mult) as u32)
+}
+
+/// `--codec` / `--encoder`: how `netcam send` puts video on the wire.
+fn make_codec(codec: &str, encoder: &str, size: frame::Size, fps: u32, bitrate: u32) -> Result<send::Codec> {
+    match codec {
+        "mjpeg" | "jpeg" => Ok(send::Codec::Mjpeg),
+        "h264" => {
+            let enc = if encoder == "auto" {
+                if pi_encoder_present() { "hw" } else { "soft" }
+            } else {
+                encoder
+            };
+            let (w, h) = (size.width, size.height);
+            let make: Box<send::EncoderFactory> = match enc {
+                #[cfg(target_os = "linux")]
+                "hw" => Box::new(move || {
+                    Ok(Box::new(netcam::m2m::HwH264::new_sw_decode(w, h, fps, bitrate)?) as Box<dyn netcam::encode::VideoEncoder>)
+                }),
+                #[cfg(target_os = "linux")]
+                "hw-decode" => Box::new(move || {
+                    Ok(Box::new(netcam::m2m::HwH264::new(w, h, fps, bitrate)?) as Box<dyn netcam::encode::VideoEncoder>)
+                }),
+                #[cfg(feature = "h264")]
+                "soft" => {
+                    let _ = (w, h);
+                    Box::new(move || {
+                        Ok(Box::new(netcam::encode::SoftH264::new(fps, bitrate)?) as Box<dyn netcam::encode::VideoEncoder>)
+                    })
+                }
+                other => bail!("encoder '{other}' isn't available in this build (try hw, hw-decode or soft)"),
+            };
+            Ok(send::Codec::H264(make))
+        }
+        other => bail!("unknown --codec {other} (mjpeg or h264)"),
+    }
+}
+
+fn pi_encoder_present() -> bool {
+    std::fs::read_to_string("/sys/class/video4linux/video11/name").is_ok_and(|n| n.trim() == "bcm2835-codec-encode")
 }
 
 fn resolve(t: &str) -> Result<SocketAddr> {

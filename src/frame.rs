@@ -74,6 +74,46 @@ fn convert_rows(
     }
 }
 
+/// Convert planar YUV 4:2:0 (decoded H.264, already limited-range BT.601)
+/// into YUYV at `out` size, nearest-neighbour scaling, split across cores.
+#[allow(clippy::too_many_arguments)]
+pub fn yuv420_to_yuyv(
+    y: &[u8],
+    u: &[u8],
+    v: &[u8],
+    strides: (usize, usize, usize),
+    src_w: usize,
+    src_h: usize,
+    out_size: Size,
+    out: &mut [u8],
+) {
+    let (ow, oh) = (out_size.width as usize, out_size.height as usize);
+    assert_eq!(out.len(), ow * oh * 2);
+    let xmap: Vec<usize> = (0..ow).map(|x| x * src_w / ow).collect();
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4);
+    let rows_per = oh.div_ceil(threads);
+    std::thread::scope(|s| {
+        for (band, chunk) in out.chunks_mut(rows_per * ow * 2).enumerate() {
+            let xmap = &xmap;
+            s.spawn(move || {
+                for (i, dst) in chunk.chunks_exact_mut(ow * 2).enumerate() {
+                    let sy = ((band * rows_per + i) * src_h / oh).min(src_h - 1);
+                    let yr = &y[sy * strides.0..];
+                    let ur = &u[(sy / 2) * strides.1..];
+                    let vr = &v[(sy / 2) * strides.2..];
+                    for (x, px) in dst.chunks_exact_mut(4).enumerate() {
+                        let (x0, x1) = (xmap[2 * x], xmap[2 * x + 1]);
+                        px[0] = yr[x0];
+                        px[1] = ur[x0 / 2];
+                        px[2] = yr[x1];
+                        px[3] = vr[x0 / 2];
+                    }
+                }
+            });
+        }
+    });
+}
+
 #[inline]
 fn luma(r: i32, g: i32, b: i32) -> u8 {
     (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8

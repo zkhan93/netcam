@@ -77,6 +77,9 @@ impl FrameSource for TestPattern {
             }
         }
         self.n += 1;
+        // Wall-clock stamp in the pixels, for end-to-end latency measurement
+        // (`netcam recv --measure`, tools/latency_probe.py).
+        crate::stamp::stamp_rgb(&mut self.rgb, w, crate::stamp::now_us());
         out.clear();
         let mut enc = jpeg_encoder::Encoder::new(&mut *out, 80);
         enc.set_sampling_factor(jpeg_encoder::SamplingFactor::F_2_1); // 4:2:2 like UVC cameras
