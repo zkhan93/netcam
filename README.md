@@ -32,10 +32,10 @@ build rather than reuse.
 - **Video only while watched:** the Linux receiver asks the Pi for video only
   while an app has the camera open, so the C920 and the Wi-Fi stay idle
   otherwise.
-- **macOS:** `netcam.app` plus a Camera Extension in `macos/`, using the
-  same Rust core through a C API. The C API and the Mac static libraries are
-  built and tested here. The Swift has never been compiled; see
-  `macos/README.md`.
+- **macOS works (video):** `netcam.app` and its Camera Extension (`macos/`,
+  same Rust core through a C API) are built, signed and installed on the Mac.
+  Teams and Photo Booth show the Pi's camera, on demand. There's no Mac
+  microphone yet: that needs a Core Audio plug-in.
 - Earlier proofs and measurements are further down.
 
 ## Quick start: what to run where
@@ -592,8 +592,9 @@ but LemurCam needs H.264.
    after. Still to check: after a reboot of both, the camera comes up with no
    manual steps.
 2. (merged into 1)
-3. **macOS:** first build on a Mac (`macos/README.md`), then fix what the
-   compiler and signing find. Check Local Network privacy for the extension.
+3. **macOS:** video done 2026-12-10 (see `macos/README.md`). Next: the
+   microphone as a Core Audio Audio Server Plug-in; Developer ID signing and
+   notarization for other Macs.
 4. Glass-to-glass latency with the real camera (stopwatch test). End-to-end
    software latency was measured only with the stamped test sender (~5–12 ms).
 5. Bandwidth: 40–60 Mbit/s for 720p30 from the C920. Fine on home Wi-Fi so far;

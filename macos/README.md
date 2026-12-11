@@ -13,13 +13,18 @@ the Pi answers, and the frames go to the app. With no sender, apps see the
 "NO SIGNAL" card. When the last app closes the camera, the Pi turns its camera
 off again.
 
-**Status (2026-12-10):** builds on the Mac (macOS 26.7, Xcode 26.6):
-unsigned with no changes, and signed with team provisioning up to code signing
-(which needs the keychain of a logged-in session). Not yet installed or run.
-Earlier status: written on Linux, never compiled. The Rust library and C API
-are built and tested on Linux (`tests/c/run.sh`), and `libnetcam.a` builds for
-both Mac architectures. The Swift, the Xcode project and the signing setup
-still need a first build on a Mac. Expect a few small fixes.
+**Status (2026-12-10): working.** Built and signed on the Mac (macOS 26.7,
+Xcode 26.6, team NEXUSCRAFT LABS) with `build-signed.sh`, installed from
+/Applications and approved. `systemextensionsctl` shows
+`com.nexuscraftlabs.netcam.camera [activated enabled]`, and AVFoundation lists
+the camera "netcam". **Teams and Photo Booth show the Pi's C920 picture.** The
+Pi's log shows the Mac subscribing when an app opens the camera and leaving
+when it closes, with the C920 turning off in between. The Swift compiled with
+no changes from what was written on Linux.
+
+**No microphone on macOS yet.** Camera extensions are video-only. A Mac input
+device needs a Core Audio **Audio Server Plug-in** (the mechanism BlackHole and
+Loopback use), which isn't built.
 
 ## What you need
 
