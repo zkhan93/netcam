@@ -625,8 +625,12 @@ What limits it, and what was learnt on the way:
 - **The hardware MJPEG decoder** (`/dev/video10`, `--encoder hw-decode`)
   never consumed a frame in two tries. Each time, stopping it wedged the
   VideoCore codec firmware until a reboot ("Failed disabling i/p port",
-  kernel WARNING in `__vb2_queue_cancel`), while Basar's ISP camera kept
-  running. Per the driver source, a decoder must get `V4L2_DEC_CMD_STOP` and a
+  kernel WARNING in `__vb2_queue_cancel`). After the first wedge Basar's ISP
+  camera kept running. **After the second, the ISP failed too** ("bcm2835-isp:
+  Failed vchiq_mmal_port_set_format ... ret -62"; libcamera "Unable to set
+  format"), so Basar's camera was down until the Pi rebooted. netcam now
+  refuses `--encoder hw-decode` unless `NETCAM_I_ACCEPT_FIRMWARE_WEDGE=1` is
+  set, and `hw-test` only tests the encoder. Per the driver source, a decoder must get `V4L2_DEC_CMD_STOP` and a
   drain before STREAMOFF. A plausible cause, not yet tested: the firmware's
   MJPEG decode may not take 4:2:2 JPEGs, which is what the C920 sends.
   Debian's ffmpeg doesn't offer `mjpeg_v4l2m2m` at all. Don't use it

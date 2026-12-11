@@ -218,6 +218,12 @@ fn make_codec(codec: &str, encoder: &str, size: frame::Size, fps: u32, bitrate: 
                     Ok(Box::new(netcam::m2m::HwH264::new_sw_decode(w, h, fps, bitrate, decode_threads)?) as Box<dyn netcam::encode::VideoEncoder>)
                 }),
                 #[cfg(target_os = "linux")]
+                "hw-decode" if std::env::var_os("NETCAM_I_ACCEPT_FIRMWARE_WEDGE").is_none() => bail!(
+                    "--encoder hw-decode uses the Pi's hardware MJPEG decoder, which wedged the VideoCore \
+                     firmware in every test so far. That took the camera ISP down too (Basar), until a reboot. \
+                     Set NETCAM_I_ACCEPT_FIRMWARE_WEDGE=1 only if a reboot is acceptable."
+                ),
+                #[cfg(target_os = "linux")]
                 "hw-decode" => Box::new(move || {
                     Ok(Box::new(netcam::m2m::HwH264::new(w, h, fps, bitrate)?) as Box<dyn netcam::encode::VideoEncoder>)
                 }),
