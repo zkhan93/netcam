@@ -168,7 +168,7 @@ fn audio_loop(sock: Arc<UdpSocket>, hub: Hub, mut open: Box<AudioFactory>) {
             seq = seq.wrapping_add(1);
             ts = ts.wrapping_add(f.frames_per_packet() as u32);
             for t in &targets {
-                let _ = sock.send_to(&pkt, t);
+                let _ = crate::net::send_with_tos(&sock, &pkt, *t, crate::net::TOS_VOICE);
             }
             packets += 1;
             if Instant::now() >= stats_at {
@@ -252,7 +252,7 @@ fn video_loop(cfg: &Config, sock: &UdpSocket, hub: &Hub, mut open: Box<SourceFac
             let ts = ((cap.at - start).as_micros() * 9 / 100) as u32;
             pay.packetize(&info, ts, |pkt| {
                 for to in &targets {
-                    if sock.send_to(pkt, to).is_err() {
+                    if crate::net::send_with_tos(sock, pkt, *to, crate::net::TOS_VIDEO).is_err() {
                         send_errors += 1;
                     }
                 }

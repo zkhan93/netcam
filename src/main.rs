@@ -80,6 +80,7 @@ fn main() -> Result<()> {
     let mut mic_channels: Option<u16> = None;
     let mut port: Option<u16> = None;
     let mut latency_ms = 10u32;
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables, unused_assignments))]
     let mut name = "netcam mic".to_string();
     let mut seconds = 20u64;
 
@@ -279,11 +280,12 @@ fn audio_probe(from: Option<String>, port: u16, latency_ms: u32, seconds: u64) -
     }
     let rms_db = 10.0 * (level / nsamp.max(1) as f64).max(1e-12).log10();
     eprintln!(
-        "audio-probe: {:.1} s of received audio, level {rms_db:.1} dBFS, packets {}, lost {}, underruns {}",
+        "audio-probe: {:.1} s of received audio, level {rms_db:.1} dBFS, packets {}, lost {}, underruns {}, link jitter now {:.1} ms",
         real_total as f64 / 48000.0,
         shared.packets.load(Ordering::Relaxed),
         shared.lost_packets.load(Ordering::Relaxed),
-        shared.underruns.load(Ordering::Relaxed)
+        shared.underruns.load(Ordering::Relaxed),
+        shared.jitter_us.load(Ordering::Relaxed) as f64 / 1000.0
     );
     if !ages.is_empty() {
         ages.sort_by(|a, b| a.total_cmp(b));

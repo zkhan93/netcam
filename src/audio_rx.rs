@@ -10,6 +10,12 @@
 //!   controller nudges the ratio (at most ±0.5%) to hold the buffer at the
 //!   target latency. That cancels drift between the sender's clock and this
 //!   machine's audio clock, the job PipeWire's RTP module does on Linux.
+//! - The target adapts to the link: the network thread measures how late
+//!   packets arrive (worst lateness over the last ~3 s), and the reader keeps
+//!   at least that much buffered. After an underrun it re-primes to the new,
+//!   larger target at once; when the link calms down the drift controller
+//!   brings the buffer back down slowly. So latency stays as low as the link
+//!   allows, and a busy Wi-Fi doesn't turn into constant dropouts.
 
 use std::cell::UnsafeCell;
 use std::net::SocketAddr;
@@ -97,6 +103,8 @@ pub struct Shared {
     pub lost_packets: AtomicU64,
     pub underruns: AtomicU64,
     pub packets: AtomicU64,
+    /// Worst packet lateness over the last few seconds, in microseconds.
+    pub jitter_us: AtomicU32,
 }
 
 const TAPS: usize = 16;
@@ -193,7 +201,11 @@ impl Reader {
             self.table_for = src_rate;
         }
         let ring = &self.shared.ring;
-        let target = (self.latency_ms as usize * src_rate as usize / 1000).max(1);
+        // At least the configured latency, and at least the link's recent
+        // worst lateness plus 2 ms; never more than 150 ms.
+        let jitter_us = self.shared.jitter_us.load(Ordering::Relaxed) as u64;
+        let target_us = (self.latency_ms as u64 * 1000).max(jitter_us + 2000).min(150_000);
+        let target = ((target_us * src_rate as u64 / 1_000_000) as usize).max(1);
         let avail = ring.frames_available();
 
         if self.priming {
@@ -280,6 +292,8 @@ pub fn spawn_network(cfg: Config, shared: Arc<Shared>) -> Result<JoinHandle<()>>
         let mut next_seq: Option<u16> = None;
         let mut last_active = Instant::now() - cfg.linger;
         let mut sender: Option<std::net::IpAddr> = None;
+        let mut lateness = Lateness::default();
+        let epoch = Instant::now();
         while !shared.stop.load(Ordering::Relaxed) {
             if shared.active.load(Ordering::Relaxed) {
                 last_active = Instant::now();
@@ -308,6 +322,11 @@ pub fn spawn_network(cfg: Config, shared: Arc<Shared>) -> Result<JoinHandle<()>>
                     }
                 }
                 next_seq = Some(hdr.sequence.wrapping_add(1));
+                let rate = shared.src_rate.load(Ordering::Relaxed);
+                if rate > 0 {
+                    let j = lateness.update(epoch.elapsed().as_micros() as i64, hdr.timestamp, rate);
+                    shared.jitter_us.store(j, Ordering::Relaxed);
+                }
                 for fr in payload.chunks_exact(2 * ch) {
                     let s = |i: usize| i16::from_be_bytes([fr[2 * i], fr[2 * i + 1]]) as f32 / 32768.0;
                     let frame = if ch == 1 { [s(0), s(0)] } else { [s(0), s(1)] };
@@ -318,11 +337,40 @@ pub fn spawn_network(cfg: Config, shared: Arc<Shared>) -> Result<JoinHandle<()>>
                 if shared.src_rate.load(Ordering::Relaxed) != f.rate || channels != f.channels {
                     channels = f.channels;
                     shared.src_rate.store(f.rate, Ordering::Release);
+                    lateness = Lateness::default();
                     shared.generation.fetch_add(1, Ordering::AcqRel);
                 }
             }
         }
     })?)
+}
+
+/// Packet lateness tracker: transit = arrival time - RTP media time. The
+/// earliest transit in a window is the "on time" baseline; lateness is how
+/// far each packet trails it. Returns the worst lateness over ~3 s (µs).
+#[derive(Default)]
+pub struct Lateness {
+    ext_ts: Option<(u32, i64)>, // last raw ts, extended ts
+    window: std::collections::VecDeque<(i64, i64)>, // (arrival µs, transit µs)
+}
+
+impl Lateness {
+    pub fn update(&mut self, arrival_us: i64, rtp_ts: u32, rate: u32) -> u32 {
+        let ext = match self.ext_ts {
+            None => rtp_ts as i64,
+            Some((last, ext)) => ext + rtp_ts.wrapping_sub(last) as i32 as i64,
+        };
+        self.ext_ts = Some((rtp_ts, ext));
+        let media_us = ext * 1_000_000 / rate as i64;
+        let transit = arrival_us - media_us;
+        self.window.push_back((arrival_us, transit));
+        while self.window.front().is_some_and(|&(t, _)| arrival_us - t > 3_000_000) {
+            self.window.pop_front();
+        }
+        let base = self.window.iter().map(|&(_, x)| x).min().unwrap_or(transit);
+        let worst = self.window.iter().map(|&(_, x)| x - base).max().unwrap_or(0);
+        worst.clamp(0, u32::MAX as i64) as u32
+    }
 }
 
 pub fn new_shared(buffer_ms: u32) -> Arc<Shared> {
@@ -335,6 +383,7 @@ pub fn new_shared(buffer_ms: u32) -> Arc<Shared> {
         lost_packets: AtomicU64::new(0),
         underruns: AtomicU64::new(0),
         packets: AtomicU64::new(0),
+        jitter_us: AtomicU32::new(0),
     })
 }
 
@@ -412,6 +461,24 @@ mod tests {
             r.read(&mut out);
         }
         assert!(shared.underruns.load(Ordering::Relaxed) >= 1);
+    }
+
+    #[test]
+    fn lateness_tracks_the_worst_recent_delay() {
+        let mut l = Lateness::default();
+        // 2 ms packets at 48 kHz (96 samples), all on time
+        for i in 0..100i64 {
+            assert_eq!(l.update(i * 2000, (i * 96) as u32, 48000), 0);
+        }
+        // one packet 15 ms late
+        let j = l.update(100 * 2000 + 15_000, (100 * 96) as u32, 48000);
+        assert!((14_900..=15_100).contains(&j), "{j}");
+        // 4 s later, back on time: the spike has aged out of the window
+        let mut last = 0;
+        for i in 101..2200i64 {
+            last = l.update(i * 2000, (i * 96) as u32, 48000);
+        }
+        assert_eq!(last, 0);
     }
 
     #[test]

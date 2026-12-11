@@ -14,6 +14,7 @@ pub mod frame;
 pub mod jpeg_tables;
 #[cfg(target_os = "linux")]
 pub mod mic;
+pub mod net;
 pub mod recv;
 pub mod rtp;
 pub mod rtpjpeg;
