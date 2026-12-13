@@ -637,6 +637,48 @@ What limits it, and what was learnt on the way:
   without a plan for reboots.
 - `basar-daemon` on pi-bot is **disabled** at boot: after a Pi reboot it has
   to be started by hand.
+- **No firmware update fixes the decoder** (research, 2026-12-11). pi-bot
+  already runs the newest firmware (2026-09-15). The same hang is open
+  upstream on 2026 firmware with 6.12 and 6.18 kernels, and it happens even
+  on valid JPEGs with full Huffman tables (raspberrypi/linux#5142, #7163,
+  #7675; pikvm/pikvm#1704). Stay on CPU decode.
+
+### Deployed: H.264 everywhere (2026-12-11)
+
+`netcam-send.service` on pi-bot now runs `--codec h264 --encoder hw
+--bitrate 6M --decode-threads 3` at 720p. Every receiver needs this version,
+because older ones only understand MJPEG. Measured pi-bot → laptop with the
+real camera on 2026-12-12:
+
+| | MJPEG (before) | H.264 (now) |
+|---|---|---|
+| Wi-Fi per receiver | 74-88 Mbit/s | **4.3-4.6 Mbit/s** |
+| Ping to the Pi while streaming (median / p95) | 32 / 99 ms | **5.1 / 11 ms** (idle: 4.5 / 8) |
+| Frame rate | 30 fps | 21-23 fps (Pi CPU is full: 2.5% idle) |
+| Pi, capture to sent | a few ms | 33-41 ms |
+
+### Several receivers
+
+Capture, JPEG decode and H.264 encode run **once per frame, whatever the
+number of receivers**. Each receiver then gets its own copy of the packets
+(unicast). An extra receiver costs about 4.5 Mbit/s of Wi-Fi and **about
+0.7 ms of Pi CPU per frame** (the stats line's `send ... CPU` figure, which
+is thread CPU time, not wall time). Several apps on one machine share that
+machine's single receiver and cost the Pi nothing.
+
+Batching the sends with `sendmmsg` was tried and A/B-tested on pi-bot, and it
+**did not help**. Send CPU per frame for 1 / 4 receivers:
+
+| | 1 receiver | 4 receivers |
+|---|---|---|
+| One `sendmsg` per packet (kept) | 0.8 ms | 2.1-3.0 ms |
+| `sendmmsg` batch | 1.0 ms | 2.4-3.4 ms |
+
+The per-packet cost is the kernel's UDP/IP stack and the Wi-Fi driver, not
+the system-call entry. Wall-clock send time is about twice the CPU time
+because the send thread waits for a free core on the saturated Pi. Only
+multicast would make the Pi's radio send once, and on Wi-Fi it goes out at
+the basic rate without retries, so netcam stays on unicast.
 
 ## Left to do
 

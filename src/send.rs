@@ -240,6 +240,7 @@ fn video_loop(cfg: &Config, sock: &UdpSocket, hub: &Hub, mut open: Box<SourceFac
         };
         let (mut frames, mut bytes, mut bad, mut send_errors) = (0u64, 0u64, 0u64, 0u64);
         let mut encode_time = Duration::ZERO;
+        let mut send_cpu = Duration::ZERO;
         let (mut stale, mut send_time, mut send_max, mut age_sum, mut age_max) =
             (0u64, Duration::ZERO, Duration::ZERO, Duration::ZERO, Duration::ZERO);
         let mut stats_at = Instant::now() + Duration::from_secs(10);
@@ -273,6 +274,7 @@ fn video_loop(cfg: &Config, sock: &UdpSocket, hub: &Hub, mut open: Box<SourceFac
                 }
             };
             let t0;
+            let cpu0;
             let payload_bytes;
             if let Some(enc) = encoder.as_mut() {
                 let want_key = std::mem::take(&mut hub.lock().unwrap().keyframe_wanted);
@@ -297,6 +299,7 @@ fn video_loop(cfg: &Config, sock: &UdpSocket, hub: &Hub, mut open: Box<SourceFac
                     eprintln!("netcam: streaming H.264 (first access unit {} KB)", out[0].au.len() / 1024);
                 }
                 t0 = Instant::now();
+                cpu0 = thread_cpu();
                 payload_bytes = out.iter().map(|e| e.au.len()).sum::<usize>();
                 for e in &out {
                     pay264.packetize(&e.au, ts, &mut send);
@@ -323,12 +326,14 @@ fn video_loop(cfg: &Config, sock: &UdpSocket, hub: &Hub, mut open: Box<SourceFac
                     );
                 }
                 t0 = Instant::now();
+                cpu0 = thread_cpu();
                 payload_bytes = info.scan.len();
                 pay.packetize(&info, ts, &mut send);
             }
             // How long sending took (all receivers), and how old the frame
             // was when its last packet left: the sender's share of latency.
             let sent = Instant::now();
+            send_cpu += thread_cpu().saturating_sub(cpu0);
             send_time += sent - t0;
             send_max = send_max.max(sent - t0);
             let age = (sent - cap.at) + cap.queued; // capture -> last packet sent
@@ -342,7 +347,7 @@ fn video_loop(cfg: &Config, sock: &UdpSocket, hub: &Hub, mut open: Box<SourceFac
             if now >= stats_at {
                 let n = frames.max(1) as u32;
                 eprintln!(
-                    "netcam: {:.1} fps, {:.1} Mbit/s per receiver, {} receivers | encode {:.1} ms/frame, send {:.1} ms/frame (max {:.0}), \
+                    "netcam: {:.1} fps, {:.1} Mbit/s per receiver, {} receivers | encode {:.1} ms/frame, send {:.1} ms/frame (max {:.0}, CPU {:.1}), \
                      capture-to-sent {:.1} ms (max {:.0}), {} stale frames dropped, {} bad, {} send errors",
                     frames as f64 / 10.0,
                     bytes as f64 * 8.0 / 10.0 / 1e6,
@@ -350,17 +355,26 @@ fn video_loop(cfg: &Config, sock: &UdpSocket, hub: &Hub, mut open: Box<SourceFac
                     (encode_time / n).as_secs_f64() * 1e3,
                     (send_time / n).as_secs_f64() * 1e3,
                     send_max.as_secs_f64() * 1e3,
+                    (send_cpu / n).as_secs_f64() * 1e3,
                     (age_sum / n).as_secs_f64() * 1e3,
                     age_max.as_secs_f64() * 1e3,
                     stale,
                     bad,
                     send_errors
                 );
-                (frames, bytes, stale, encode_time) = (0, 0, 0, Duration::ZERO);
+                (frames, bytes, stale, encode_time, send_cpu) = (0, 0, 0, Duration::ZERO, Duration::ZERO);
                 (send_time, send_max, age_sum, age_max) = (Duration::ZERO, Duration::ZERO, Duration::ZERO, Duration::ZERO);
                 stats_at = now + Duration::from_secs(10);
             }
         }
         drop(src);
     }
+}
+
+/// CPU time this thread has used. Send time minus send CPU is time spent
+/// waiting (for a free core on a busy Pi, or a full socket buffer).
+fn thread_cpu() -> Duration {
+    let mut t: libc::timespec = unsafe { std::mem::zeroed() };
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
 }
