@@ -246,6 +246,7 @@ fn video_loop(cfg: &Config, sock: &UdpSocket, hub: &Hub, mut open: Box<SourceFac
         let mut stats_at = Instant::now() + Duration::from_secs(10);
         let mut first = true;
         let mut in_flight: std::collections::VecDeque<(Instant, Duration)> = Default::default();
+        let mut origins: Vec<(Instant, Duration)> = Vec::new();
         loop {
             {
                 let s = hub.lock().unwrap();
@@ -270,7 +271,7 @@ fn video_loop(cfg: &Config, sock: &UdpSocket, hub: &Hub, mut open: Box<SourceFac
             let ts = ts_of(cap.at);
             // The frame whose packets go out now: with a pipelined encoder
             // that is an earlier capture than `cap`.
-            let mut origin = (cap.at, cap.queued);
+            origins.clear();
             let mut send = |pkt: &[u8]| {
                 for to in &targets {
                     if crate::net::send_with_tos(sock, pkt, *to, crate::net::TOS_VIDEO).is_err() {
@@ -313,7 +314,8 @@ fn video_loop(cfg: &Config, sock: &UdpSocket, hub: &Hub, mut open: Box<SourceFac
                 payload_bytes = out.iter().map(|e| e.au.len()).sum::<usize>();
                 for e in &out {
                     // Encoders emit frames in order, one per input frame.
-                    origin = in_flight.pop_front().unwrap_or(origin);
+                    let origin = in_flight.pop_front().unwrap_or((cap.at, cap.queued));
+                    origins.push(origin);
                     pay264.packetize(&e.au, ts_of(origin.0), &mut send);
                 }
                 if in_flight.len() > 16 {
@@ -351,11 +353,16 @@ fn video_loop(cfg: &Config, sock: &UdpSocket, hub: &Hub, mut open: Box<SourceFac
             send_cpu += thread_cpu().saturating_sub(cpu0);
             send_time += sent - t0;
             send_max = send_max.max(sent - t0);
-            let age = (sent - origin.0) + origin.1; // capture -> last packet sent
-            age_sum += age;
-            age_max = age_max.max(age);
+            if origins.is_empty() {
+                origins.push((cap.at, cap.queued)); // MJPEG: the frame just captured
+            }
+            for &(at, queued) in &origins {
+                let age = (sent - at) + queued; // capture -> last packet sent
+                age_sum += age;
+                age_max = age_max.max(age);
+            }
             stale += cap.stale_dropped as u64;
-            frames += 1;
+            frames += origins.len() as u64;
             bytes += payload_bytes as u64;
 
             let now = Instant::now();
