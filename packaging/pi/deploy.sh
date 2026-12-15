@@ -25,7 +25,8 @@ if ssh -n "$host" 'grep -qx bcm2835-codec-encode /sys/class/video4linux/video*/n
   RUSTFLAGS="-C linker=rust-lld -C link-self-contained=yes" cargo build --release --no-default-features --target "$target"
   scp -q "target/$target/release/netcam" "$host":netcam/
 else
-  url=$(git remote get-url origin)
+  # read-only HTTPS clone: the Pi needs no GitHub key
+  url=$(git remote get-url origin | sed "s#^git@github.com:#https://github.com/#")
   ssh -n "$host" "set -e; export PATH=\$HOME/.cargo/bin:\$PATH
     command -v cargo >/dev/null || { echo 'install Rust on $host first: https://rustup.rs' >&2; exit 1; }
     [ -d netcam-src/.git ] || git clone -q '$url' netcam-src
