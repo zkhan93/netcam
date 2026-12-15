@@ -228,12 +228,10 @@ fn make_codec(codec: &str, encoder: &str, size: frame::Size, fps: u32, bitrate: 
                     Ok(Box::new(netcam::m2m::HwH264::new(w, h, fps, bitrate)?) as Box<dyn netcam::encode::VideoEncoder>)
                 }),
                 #[cfg(feature = "h264")]
-                "soft" => {
-                    let _ = (w, h);
-                    Box::new(move || {
-                        Ok(Box::new(netcam::encode::SoftH264::new(fps, bitrate)?) as Box<dyn netcam::encode::VideoEncoder>)
-                    })
-                }
+                "soft" => Box::new(move || {
+                    Ok(Box::new(netcam::encode::SoftH264::new(w, h, fps, bitrate, decode_threads)?)
+                        as Box<dyn netcam::encode::VideoEncoder>)
+                }),
                 other => bail!("encoder '{other}' isn't available in this build (try hw, hw-decode or soft)"),
             };
             Ok(send::Codec::H264(make))
