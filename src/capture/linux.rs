@@ -21,6 +21,7 @@ pub struct V4l2Mjpeg {
     pub fps: f64,
     streaming: bool,
     stale: u32,
+    damaged: u32,
 }
 
 // The mmap'd buffers are only touched from the thread that owns the source.
@@ -93,7 +94,7 @@ impl V4l2Mjpeg {
         req.memory = v4l2::MEMORY_MMAP;
         v4l2::ioctl(fd, v4l2::VIDIOC_REQBUFS, &mut req).context("requesting capture buffers")?;
 
-        let mut me = Self { file, bufs: Vec::new(), card, size, fps, streaming: false, stale: 0 };
+        let mut me = Self { file, bufs: Vec::new(), card, size, fps, streaming: false, stale: 0, damaged: 0 };
         for i in 0..req.count {
             let mut b = Self::blank_buf();
             b.index = i;
@@ -133,7 +134,18 @@ impl FrameSource for V4l2Mjpeg {
     fn next_frame(&mut self, out: &mut Vec<u8>) -> Result<Captured> {
         let fd = self.file.as_raw_fd();
         let mut b = Self::blank_buf();
-        v4l2::ioctl(fd, v4l2::VIDIOC_DQBUF, &mut b).context("reading a frame from the camera")?;
+        loop {
+            v4l2::ioctl(fd, v4l2::VIDIOC_DQBUF, &mut b).context("reading a frame from the camera")?;
+            // Part of the frame was lost on USB. Older kernels dropped these
+            // (uvcvideo nodrop=0); since 6.x they arrive flagged, and the gap
+            // decodes as a flat gray band across the bottom. Skip them.
+            if b.flags & v4l2::BUF_FLAG_ERROR == 0 && b.bytesused > 0 {
+                break;
+            }
+            self.damaged += 1;
+            v4l2::ioctl(fd, v4l2::VIDIOC_QBUF, &mut b).context("requeueing capture buffer")?;
+            b = Self::blank_buf();
+        }
         // If the sender fell behind (slow Wi-Fi, many receivers), newer frames
         // are already waiting: hand those back and use the newest, so delay
         // never piles up. A slow link costs frames, not latency.
@@ -145,6 +157,11 @@ impl FrameSource for V4l2Mjpeg {
             let mut newer = Self::blank_buf();
             if v4l2::ioctl(fd, v4l2::VIDIOC_DQBUF, &mut newer).is_err() {
                 break;
+            }
+            if newer.flags & v4l2::BUF_FLAG_ERROR != 0 || newer.bytesused == 0 {
+                self.damaged += 1;
+                v4l2::ioctl(fd, v4l2::VIDIOC_QBUF, &mut newer).context("requeueing capture buffer")?;
+                continue;
             }
             v4l2::ioctl(fd, v4l2::VIDIOC_QBUF, &mut b).context("requeueing capture buffer")?;
             b = newer;
@@ -167,7 +184,7 @@ impl FrameSource for V4l2Mjpeg {
         } else {
             std::time::Duration::ZERO
         };
-        Ok(Captured { at, stale_dropped: std::mem::take(&mut self.stale), queued })
+        Ok(Captured { at, stale_dropped: std::mem::take(&mut self.stale), damaged_dropped: std::mem::take(&mut self.damaged), queued })
     }
 }
 

@@ -15,6 +15,8 @@ pub struct Captured {
     pub at: Instant,
     /// Older frames skipped to deliver this one (the sender was behind).
     pub stale_dropped: u32,
+    /// Frames the driver flagged as damaged, skipped before this one.
+    pub damaged_dropped: u32,
     /// How long the frame waited in the driver after capture (0 if unknown).
     pub queued: std::time::Duration,
 }
@@ -84,6 +86,6 @@ impl FrameSource for TestPattern {
         let mut enc = jpeg_encoder::Encoder::new(&mut *out, 80);
         enc.set_sampling_factor(jpeg_encoder::SamplingFactor::F_2_1); // 4:2:2 like UVC cameras
         enc.encode(&self.rgb, w as u16, h as u16, jpeg_encoder::ColorType::Rgb)?;
-        Ok(Captured { at, stale_dropped: 0, queued: Duration::ZERO })
+        Ok(Captured { at, stale_dropped: 0, damaged_dropped: 0, queued: Duration::ZERO })
     }
 }

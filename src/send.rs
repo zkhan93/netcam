@@ -243,6 +243,7 @@ fn video_loop(cfg: &Config, sock: &UdpSocket, hub: &Hub, mut open: Box<SourceFac
         let mut send_cpu = Duration::ZERO;
         let (mut stale, mut send_time, mut send_max, mut age_sum, mut age_max) =
             (0u64, Duration::ZERO, Duration::ZERO, Duration::ZERO, Duration::ZERO);
+        let mut damaged = 0u64;
         let mut stats_at = Instant::now() + Duration::from_secs(10);
         let mut first = true;
         let mut in_flight: std::collections::VecDeque<(Instant, Duration)> = Default::default();
@@ -266,6 +267,8 @@ fn video_loop(cfg: &Config, sock: &UdpSocket, hub: &Hub, mut open: Box<SourceFac
                     break;
                 }
             };
+            stale += cap.stale_dropped as u64;
+            damaged += cap.damaged_dropped as u64;
             // 90 kHz RTP clock from the capture time.
             let ts_of = |at: Instant| ((at - start).as_micros() * 9 / 100) as u32;
             let ts = ts_of(cap.at);
@@ -361,7 +364,6 @@ fn video_loop(cfg: &Config, sock: &UdpSocket, hub: &Hub, mut open: Box<SourceFac
                 age_sum += age;
                 age_max = age_max.max(age);
             }
-            stale += cap.stale_dropped as u64;
             frames += origins.len() as u64;
             bytes += payload_bytes as u64;
 
@@ -370,7 +372,7 @@ fn video_loop(cfg: &Config, sock: &UdpSocket, hub: &Hub, mut open: Box<SourceFac
                 let n = frames.max(1) as u32;
                 eprintln!(
                     "netcam: {:.1} fps, {:.1} Mbit/s per receiver, {} receivers | encode {:.1} ms/frame, send {:.1} ms/frame (max {:.0}, CPU {:.1}), \
-                     capture-to-sent {:.1} ms (max {:.0}), {} stale frames dropped, {} bad, {} send errors",
+                     capture-to-sent {:.1} ms (max {:.0}), {} stale frames dropped, {} damaged by the camera link, {} bad, {} send errors",
                     frames as f64 / 10.0,
                     bytes as f64 * 8.0 / 10.0 / 1e6,
                     targets.len(),
@@ -381,10 +383,11 @@ fn video_loop(cfg: &Config, sock: &UdpSocket, hub: &Hub, mut open: Box<SourceFac
                     (age_sum / n).as_secs_f64() * 1e3,
                     age_max.as_secs_f64() * 1e3,
                     stale,
+                    damaged,
                     bad,
                     send_errors
                 );
-                (frames, bytes, stale, encode_time, send_cpu) = (0, 0, 0, Duration::ZERO, Duration::ZERO);
+                (frames, bytes, stale, damaged, encode_time, send_cpu) = (0, 0, 0, 0, Duration::ZERO, Duration::ZERO);
                 (send_time, send_max, age_sum, age_max) = (Duration::ZERO, Duration::ZERO, Duration::ZERO, Duration::ZERO);
                 stats_at = now + Duration::from_secs(10);
             }

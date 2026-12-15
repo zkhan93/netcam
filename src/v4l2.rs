@@ -10,6 +10,8 @@ pub const BUF_TYPE_VIDEO_OUTPUT: u32 = 2;
 pub const BUF_TYPE_VIDEO_CAPTURE_MPLANE: u32 = 9;
 pub const BUF_TYPE_VIDEO_OUTPUT_MPLANE: u32 = 10;
 pub const BUF_FLAG_KEYFRAME: u32 = 0x0000_0008;
+/// The driver lost part of this frame (e.g. USB packets) but returned it anyway.
+pub const BUF_FLAG_ERROR: u32 = 0x0000_0040;
 pub const EVENT_SOURCE_CHANGE: u32 = 5;
 pub const CAP_VIDEO_CAPTURE: u32 = 0x0000_0001;
 pub const CAP_VIDEO_OUTPUT: u32 = 0x0000_0002;
