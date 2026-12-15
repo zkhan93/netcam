@@ -680,6 +680,45 @@ because the send thread waits for a free core on the saturated Pi. Only
 multicast would make the Pi's radio send once, and on Wi-Fi it goes out at
 the basic rate without retries, so netcam stays on unicast.
 
+## The camera moved to a Pi 5 (2026-12-14)
+
+The C920 now hangs off `pi5` (Raspberry Pi 5, Debian 13 trixie,
+192.168.1.110). pi-bot's `netcam-send` is stopped and disabled.
+- **Clients need no change.** Every receiver finds the sender by broadcast
+  (the laptop camera and mic, and the Mac camera and mic). Only one sender
+  may answer on the network, which is why pi-bot's is disabled.
+- **The Pi 5 has no H.264 encoder**, only an HEVC decoder. It encodes with
+  OpenH264 in software, so `deploy.sh` has the Pi build netcam itself from
+  GitHub (HTTPS clone, Rust from rustup in `~/.cargo`) instead of copying the
+  static Pi 4 build.
+- **IPv6 is broken on the Pi 5's network** (downloads stalled at ~20 KB/s and
+  then 0; IPv4 runs at 9-16 MB/s). rustup had to be installed with
+  `RUSTUP_USE_CURL=1` so it fell back to IPv4.
+- The Pi 5's Wi-Fi signal is weak (-64 dBm, link quality 46/70). The
+  laptop ↔ Pi 5 link still carried 60-85 Mbit/s (scp of 20 MB).
+
+1080p30 in software, real C920, Pi 5 → laptop:
+
+| OpenH264 on the Pi 5, 1080p | fps | encode ms/frame | Pi CPU busy |
+|---|---|---|---|
+| One thread: decode, convert, encode | 13.8 | 72 | ~25% |
+| JPEG decode + RGB→I420 on a 2-thread pool | 22.9 | 43 | 41% |
+| + 4 encoder threads, ≤1200-byte slices (**default**) | **30.0** | **19** | 51% |
+| + low complexity (not used: quality) | 30.0 | 16 | 44% |
+
+A real 1080p C920 JPEG decodes in 17.6 ms on one Pi 5 core (91 ms on the
+Pi 4). At 720p the single-thread encoder already held 30 fps (33 ms per frame).
+
+The final build gives 30.0 fps sent, 29.9-30.0 fps received, 0 lost, and
+4.5 ms decode on the laptop. True capture-to-sent is **about 45 ms**
+(p100 ~90 ms). Before 2026-12-14 the stat paired a pipelined encoder's
+output with the frame just captured, which understated it by up to a frame.
+The Pi 4 numbers above have the same flaw. About 10 ms of the 45 is a decoded
+frame waiting for the next camera frame before it is encoded.
+
+Sender, Linux receiver and Mac camera now default to 1920x1080 (on a Pi 4,
+`install.sh` writes a 720p override to `/etc/default/netcam-send`).
+
 ## Left to do
 
 0. **Pi:** re-run `packaging/pi/deploy.sh pi-bot`. The unit installed before
