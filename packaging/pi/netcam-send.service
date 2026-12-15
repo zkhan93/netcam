@@ -6,12 +6,11 @@ Wants=network-online.target
 [Service]
 # Idle (camera and mic closed, no traffic) until a receiver subscribes on UDP 5001.
 # The mic defaults to the camera's own (--mic auto).
-# H.264, ~5 Mbit/s instead of ~80 for MJPEG. --encoder auto: the hardware
-# encoder on a Pi 4 (camera JPEGs decoded on the CPU, never the hardware
-# decoder, which wedges the firmware), OpenH264 in software elsewhere (Pi 5).
-# Override per machine in /etc/default/netcam-send, e.g. for 1080p:
-#   NETCAM_SEND_ARGS=--size 1920x1080 --fps 30 --codec h264 --encoder auto --bitrate 8M
-Environment="NETCAM_SEND_ARGS=--size 1280x720 --fps 30 --codec h264 --encoder auto --bitrate 6M --decode-threads 3"
+# H.264 at 1080p30, ~8 Mbit/s (MJPEG would be ~80-130). --encoder auto: the
+# hardware encoder on a Pi 4, OpenH264 in software elsewhere (Pi 5: about half
+# of its 4 cores). install.sh sets 720p on a Pi 4 in /etc/default/netcam-send,
+# which overrides this per machine.
+Environment="NETCAM_SEND_ARGS=--size 1920x1080 --fps 30 --codec h264 --encoder auto --bitrate 8M --decode-threads 2"
 EnvironmentFile=-/etc/default/netcam-send
 ExecStart=/usr/local/bin/netcam send --source auto $NETCAM_SEND_ARGS
 Restart=always

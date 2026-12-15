@@ -245,6 +245,7 @@ fn video_loop(cfg: &Config, sock: &UdpSocket, hub: &Hub, mut open: Box<SourceFac
             (0u64, Duration::ZERO, Duration::ZERO, Duration::ZERO, Duration::ZERO);
         let mut stats_at = Instant::now() + Duration::from_secs(10);
         let mut first = true;
+        let mut in_flight: std::collections::VecDeque<(Instant, Duration)> = Default::default();
         loop {
             {
                 let s = hub.lock().unwrap();
@@ -265,7 +266,11 @@ fn video_loop(cfg: &Config, sock: &UdpSocket, hub: &Hub, mut open: Box<SourceFac
                 }
             };
             // 90 kHz RTP clock from the capture time.
-            let ts = ((cap.at - start).as_micros() * 9 / 100) as u32;
+            let ts_of = |at: Instant| ((at - start).as_micros() * 9 / 100) as u32;
+            let ts = ts_of(cap.at);
+            // The frame whose packets go out now: with a pipelined encoder
+            // that is an earlier capture than `cap`.
+            let mut origin = (cap.at, cap.queued);
             let mut send = |pkt: &[u8]| {
                 for to in &targets {
                     if crate::net::send_with_tos(sock, pkt, *to, crate::net::TOS_VIDEO).is_err() {
@@ -283,9 +288,11 @@ fn video_loop(cfg: &Config, sock: &UdpSocket, hub: &Hub, mut open: Box<SourceFac
                     last_key_request = Instant::now();
                 }
                 let te = Instant::now();
+                in_flight.push_back((cap.at, cap.queued));
                 let out = match enc.encode(&frame) {
                     Ok(o) => o,
                     Err(e) => {
+                        in_flight.clear(); // can't tell which frame failed
                         bad += 1;
                         if cfg.verbose || bad == 1 {
                             eprintln!("netcam: encode failed: {e:#}");
@@ -294,7 +301,10 @@ fn video_loop(cfg: &Config, sock: &UdpSocket, hub: &Hub, mut open: Box<SourceFac
                     }
                 };
                 encode_time += te.elapsed();
-                if first && !out.is_empty() {
+                if out.is_empty() {
+                    continue; // the encoder pipeline is still filling
+                }
+                if first {
                     first = false;
                     eprintln!("netcam: streaming H.264 (first access unit {} KB)", out[0].au.len() / 1024);
                 }
@@ -302,7 +312,12 @@ fn video_loop(cfg: &Config, sock: &UdpSocket, hub: &Hub, mut open: Box<SourceFac
                 cpu0 = thread_cpu();
                 payload_bytes = out.iter().map(|e| e.au.len()).sum::<usize>();
                 for e in &out {
-                    pay264.packetize(&e.au, ts, &mut send);
+                    // Encoders emit frames in order, one per input frame.
+                    origin = in_flight.pop_front().unwrap_or(origin);
+                    pay264.packetize(&e.au, ts_of(origin.0), &mut send);
+                }
+                if in_flight.len() > 16 {
+                    in_flight.clear(); // lost track (dropped frames); start over
                 }
             } else {
                 let info = match parse(&frame) {
@@ -336,7 +351,7 @@ fn video_loop(cfg: &Config, sock: &UdpSocket, hub: &Hub, mut open: Box<SourceFac
             send_cpu += thread_cpu().saturating_sub(cpu0);
             send_time += sent - t0;
             send_max = send_max.max(sent - t0);
-            let age = (sent - cap.at) + cap.queued; // capture -> last packet sent
+            let age = (sent - origin.0) + origin.1; // capture -> last packet sent
             age_sum += age;
             age_max = age_max.max(age);
             stale += cap.stale_dropped as u64;

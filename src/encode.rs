@@ -127,27 +127,23 @@ pub struct SoftH264 {
 #[cfg(feature = "h264")]
 impl SoftH264 {
     pub fn new(width: u32, height: u32, fps: u32, bitrate: u32, decode_threads: usize) -> Result<Self> {
-        use openh264::encoder::{BitRate, Complexity, EncoderConfig, FrameRate, IntraFramePeriod, Profile, RateControlMode, UsageType};
-        let env = |k: &str| std::env::var(k).ok();
-        let mut cfg = EncoderConfig::new()
+        use openh264::encoder::{BitRate, EncoderConfig, FrameRate, IntraFramePeriod, Profile, RateControlMode, UsageType};
+        // Slices of at most ~1200 bytes let OpenH264 encode one frame on
+        // several cores (it threads per slice) and each slice fits one RTP
+        // packet, so a lost packet damages a strip, not the whole frame.
+        // Pi 5, real C920 at 1080p30: 72 ms/frame on one thread before, 19 ms
+        // with this and the decode pool; medium complexity kept for quality.
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4) as u16;
+        let cfg = EncoderConfig::new()
             .bitrate(BitRate::from_bps(bitrate))
             .max_frame_rate(FrameRate::from_hz(fps as f32))
             .usage_type(UsageType::CameraVideoRealTime)
             .rate_control_mode(RateControlMode::Bitrate)
             .profile(Profile::Baseline)
             .skip_frames(false)
-            .intra_frame_period(IntraFramePeriod::from_num_frames(fps * 2));
-        if let Some(t) = env("NETCAM_TMP_THREADS") {
-            cfg = cfg.num_threads(t.parse()?);
-        }
-        if let Some(l) = env("NETCAM_TMP_SLICE") {
-            cfg = cfg.max_slice_len(l.parse()?);
-        }
-        match env("NETCAM_TMP_COMPLEXITY").as_deref() {
-            Some("low") => cfg = cfg.complexity(Complexity::Low),
-            Some("high") => cfg = cfg.complexity(Complexity::High),
-            _ => {}
-        }
+            .intra_frame_period(IntraFramePeriod::from_num_frames(fps * 2))
+            .num_threads(cores)
+            .max_slice_len(1200);
         let enc = openh264::encoder::Encoder::with_api_config(openh264::OpenH264API::from_source(), cfg)?;
         let pool = DecodePool::new(decode_threads, move |jpeg, rgb| {
             let (w, h) = jpeg_to_rgb(jpeg, rgb)?;

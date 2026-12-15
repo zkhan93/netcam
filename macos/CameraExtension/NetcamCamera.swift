@@ -14,8 +14,8 @@ import Foundation
 import IOKit.audio
 import os.log
 
-let netcamWidth: Int32 = 1280
-let netcamHeight: Int32 = 720
+let netcamWidth: Int32 = 1920
+let netcamHeight: Int32 = 1080
 let netcamFPS: Int32 = 30
 private let log = Logger(subsystem: "netcam.camera", category: "camera")
 

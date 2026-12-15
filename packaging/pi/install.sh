@@ -13,6 +13,12 @@ if [ "${1:-}" = --uninstall ]; then
 fi
 install -m 0755 "$here/netcam" /usr/local/bin/netcam
 install -m 0644 "$here/netcam-send.service" /etc/systemd/system/netcam-send.service
+# A Pi 4 encodes in hardware but decodes the camera's JPEGs on its CPU, which
+# manages 720p (~25 fps), not 1080p30: default it to 720p.
+if [ ! -e /etc/default/netcam-send ] && grep -qx bcm2835-codec-encode /sys/class/video4linux/video*/name 2>/dev/null; then
+  echo 'NETCAM_SEND_ARGS=--size 1280x720 --fps 30 --codec h264 --encoder hw --bitrate 6M --decode-threads 3' >/etc/default/netcam-send
+  echo "Pi 4: 720p set in /etc/default/netcam-send"
+fi
 systemctl daemon-reload
 systemctl enable netcam-send.service
 systemctl restart netcam-send.service
